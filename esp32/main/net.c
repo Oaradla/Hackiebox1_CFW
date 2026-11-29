@@ -23,12 +23,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/time.h>
+#include "esp_attr.h"
 #include "esp_event.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
+#include "soc/rtc.h"
 #include "nvs.h"
 #include "FreeRTOS.h"
 #include "queue.h"
@@ -124,6 +126,7 @@ static profile_t profiles[7];
 static bool connecting;
 static uint32_t next_try;
 static int dns_sock = -1;
+static RTC_DATA_ATTR bool time_synced; /* kept over deep sleep, cleared on power loss */
 
 uint8_t net_state(void)
 {
@@ -144,6 +147,7 @@ uint32_t net_sp_version(void)
 static void on_time(struct timeval *tv)
 {
     uint32_t t = (uint32_t)tv->tv_sec;
+    time_synced = true;
     if (!clock_set(t))
     {
         debug_printf("net: time %lu <= uptime\n", (unsigned long)t);
@@ -610,8 +614,9 @@ static void net_down(const char *why)
 
 static void startup(void)
 {
-    /* the clock starts at the system time kept over deep sleep, at the
-     * build time at the latest, which the certificate checks also use. */
+    /* the certificate checks need the build time at least. The clock starts
+     * at the system time kept over deep sleep only when the 32 kHz crystal
+     * kept it; the internal RC oscillator runs minutes ahead per day. */
     struct timeval tv;
     gettimeofday(&tv, NULL);
     if (tv.tv_sec < CFW_BUILD_TIME)
@@ -619,7 +624,9 @@ static void startup(void)
         tv.tv_sec = CFW_BUILD_TIME;
         settimeofday(&tv, NULL);
     }
-    if (clock_now() < (uint32_t)tv.tv_sec)
+    bool crystal = rtc_clk_slow_src_get() == SOC_RTC_SLOW_CLK_SRC_XTAL32K;
+    debug_printf("net: slow clock %s, time %s\n", crystal ? "crystal" : "RC", time_synced ? "kept" : "unknown");
+    if (crystal && time_synced && clock_now() < (uint32_t)tv.tv_sec)
     {
         clock_set((uint32_t)tv.tv_sec);
     }

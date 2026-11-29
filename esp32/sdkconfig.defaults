@@ -77,3 +77,7 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_CONFIG_DATA=y
 CONFIG_MBEDTLS_DYNAMIC_FREE_CA_CERT=y
 # printf of newlib nano (from ROM), as on the CC3200: small stacks suffice.
 CONFIG_NEWLIB_NANO_FORMAT=y
+
+# RTC slow clock from the 32.768 kHz crystal on the board (GPIO15/16); IDF falls back to
+# the internal RC oscillator when it does not start.
+CONFIG_RTC_CLK_SRC_EXT_CRYS=y
