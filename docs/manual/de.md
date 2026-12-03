@@ -78,7 +78,7 @@ ist oder schon mit teddyCloud läuft.
 
 | | Box noch original | Box läuft schon mit teddyCloud |
 | --- | --- | --- |
-| **CC3200** | Box öffnen und flashen, im Browser oder auf der Kommandozeile, danach die SD-Karte vorbereiten | nur die SD-Karte vorbereiten |
+| **CC3200** | Box öffnen und im Browser einrichten, SD-Karte gleich mit (oder mit der Legacy-Methode auf der Kommandozeile) | nur die SD-Karte vorbereiten |
 | **ESP32** | Box öffnen und mit dem ESP32-Flasher flashen, Custom-Firmware gleich mit | über teddyCloud, ohne die Box zu öffnen |
 
 Für jeden Weg zuerst:
@@ -110,8 +110,24 @@ CC3200**:
   über die serielle Schnittstelle. Danach bietet sie den fertigen Inhalt der
   SD-Karte zum Herunterladen an: Bootloader, Custom-Firmware, Setup-Seite und
   dein Server. Entpacke ihn ins Hauptverzeichnis der Karte.
-- **Kommandozeile:** dieselben Schritte mit den Werkzeugen von HackieboxNG;
-  danach die SD-Karte vorbereiten wie im nächsten Absatz.
+- **CC3200 Legacy-Methode** (eigene Seite unter **CC3200**, auch über den
+  Knopf unten auf der Seite): dieselben Schritte mit den Werkzeugen von
+  HackieboxNG auf der Kommandozeile; danach die SD-Karte vorbereiten wie im
+  nächsten Absatz.
+
+Der erste Schritt im Browser zeigt die Warnungen, die Verkabelung mit Bildern
+und die Wahl der Firmware. Wähle dort **Custom-Firmware** und das
+Release-Paket aus der Bibliothek.
+
+![Der erste Schritt im Browser](img/de/cc3200browser.png)
+
+Mit **Original-Firmware** richtet die Seite die Box ohne Custom-Firmware ein:
+Die Box behält ihre Original-Firmware und läuft mit den Patches von
+HackieboxNG mit teddyCloud. Dafür braucht es kein Release-Paket und keine
+CFW-Unterstützung; teddyCloud lädt den Bootloader selbst aus dem aktuellen
+Release von HackieboxNG. Der Hostname darf dabei höchstens 12 Zeichen lang
+sein (eine Grenze des altUrl-Patches); eine IP wie `192.168.100.10` ist zu
+lang, dann brauchst du einen kurzen DNS-Namen.
 
 Bewahre die Sicherung des Flash gut auf.
 
@@ -629,4 +645,8 @@ zählen nur mit angehaktem **überschreiben**.
 Build wird derselben Box nicht noch einmal angeboten.
 
 **Der Browser-Weg für CC3200 fehlt.** Er braucht Chrome oder Edge am Rechner
-und teddyCloud über HTTPS.
+und teddyCloud über HTTPS. Ohne beides bleibt die CC3200 Legacy-Methode.
+
+**Custom-Firmware lässt sich im Browser nicht wählen.** In der Bibliothek von
+**Box Update** fehlt ein Release-Paket, oder die CFW-Unterstützung ist aus.
+Ohne Paket geht nur **Original-Firmware**.

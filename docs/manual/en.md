@@ -76,7 +76,7 @@ runs with teddyCloud already.
 
 | | Box still original | Box runs with teddyCloud already |
 | --- | --- | --- |
-| **CC3200** | open the box and flash it, in the browser or on the command line, then prepare the SD card | prepare the SD card only |
+| **CC3200** | open the box and set it up in the browser, SD card included (or with the legacy method on the command line) | prepare the SD card only |
 | **ESP32** | open the box and flash it with the ESP32 flasher, custom firmware included | through teddyCloud, without opening the box |
 
 For every way, first:
@@ -106,8 +106,23 @@ CC3200**:
   teddyCloud's and installs the bootloader, all over the serial port. Then it
   offers the finished content of the SD card for download: bootloader, custom
   firmware, setup page and your server. Unpack it into the root of the card.
-- **Command line:** the same steps with the tools of HackieboxNG; then
-  prepare the SD card as in the next paragraph.
+- **CC3200 legacy method** (its own page under **CC3200**, also through the
+  button at the bottom of the page): the same steps with the tools of
+  HackieboxNG on the command line; then prepare the SD card as in the next
+  paragraph.
+
+The first step in the browser shows the warnings, the wiring with pictures and
+the choice of the firmware. Choose **Custom firmware** there and the release
+package from the library.
+
+![The first step in the browser](img/en/cc3200browser.png)
+
+With **Original firmware** the page sets the box up without the custom
+firmware: the box keeps its original firmware and runs with teddyCloud through
+the patches of HackieboxNG. This needs no release package and no CFW support;
+teddyCloud fetches the bootloader itself from the current HackieboxNG release.
+The host name may then have 12 characters at most (a limit of the altUrl
+patch); an IP like `192.168.100.10` is too long, use a short DNS name then.
 
 Keep the flash backup in a safe place.
 
@@ -615,4 +630,9 @@ connection) and the remote control allowed in the settings.
 was rolled back is not offered again to the same box.
 
 **The browser way for CC3200 is missing.** It needs Chrome or Edge on a
-computer and teddyCloud opened over HTTPS.
+computer and teddyCloud opened over HTTPS. Without them, the CC3200 legacy
+method remains.
+
+**Custom firmware cannot be chosen in the browser.** The library of **Box
+update** has no release package, or the CFW support is off. Without a package
+only **Original firmware** works.
