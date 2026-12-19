@@ -408,6 +408,14 @@ void power_restore(void)
                   p.offline, p.led);
 }
 
+/* record 32265, the farewell before the network goes down (power-off or
+ * restart), so the server can take the box as offline at once. Drained by the
+ * caller while the log connection is up. */
+static void goodbye(void)
+{
+    log_fn(LOG_INFO, 22, 32265, 0, NULL);
+}
+
 /* --- off state --- */
 
 static void __attribute__((noreturn)) enter_off(const pwrstate_t *p)
@@ -459,8 +467,14 @@ static void __attribute__((noreturn)) idle_power_off(bool requested)
     step4_begun = true; /* step 4 */
     if (restart_requested)
     {
+        goodbye();
+        if (net_state() == 6)
+        {
+            log_drain();
+        }
         restart_after_interruption();
     }
+    goodbye();
     vTaskDelay(pdMS_TO_TICKS(1000));
     monitor_feed();
     if (net_state() == 6)
@@ -483,6 +497,11 @@ static void off_checks(void)
             debug_printf("pwr: crit off\n");
             monitor_power_activity(true);
             panic_power_phase(PHASE_PREPARING_OFF);
+            goodbye();
+            if (net_state() == 6)
+            {
+                log_drain();
+            }
             power_off_sequence();
         }
         return;
