@@ -588,11 +588,18 @@ FRESULT f_stat(const char *p, FILINFO *fi)
     }
     return FR_OK;
 }
+static DWORD host_free = 90000;
+static DWORD host_free_per_unlink; /* clusters a deleted file frees, for the room procedure */
 FRESULT f_unlink(const char *p)
 {
     char q[600];
     full(p, q);
-    return (unlink(q) && rmdir(q)) ? FR_NO_FILE : FR_OK;
+    if (unlink(q) && rmdir(q))
+    {
+        return FR_NO_FILE;
+    }
+    host_free += host_free_per_unlink;
+    return FR_OK;
 }
 FRESULT f_rename(const char *a, const char *b)
 {
@@ -653,6 +660,13 @@ FRESULT f_readdir(DIR *d, FILINFO *fi)
     stat(q, &st);
     fi->fsize = st.st_size;
     fi->fattrib = S_ISDIR(st.st_mode) ? AM_DIR : 0;
+    for (int i = 0; i < n_hidden; i++)
+    {
+        if (!strcmp(hidden[i], q))
+        {
+            fi->fattrib |= AM_HID;
+        }
+    }
     struct tm tm;
     time_t mt = st.st_mtime;
     gmtime_r(&mt, &tm);
@@ -672,7 +686,7 @@ static FATFS host_fs = {64, 100000};
 FRESULT f_getfree(const char *p, DWORD *n, FATFS **fs)
 {
     (void)p;
-    *n = 90000;
+    *n = host_free;
     *fs = &host_fs;
     return FR_OK;
 }
@@ -2242,6 +2256,35 @@ int main(int argc, char **argv)
         cloud_build_read();
         CHECK(cloud_build == CLOUD_BUILD, "no build block in that slot: 3.4.0");
         n_flash = 0;
+    }
+
+    printf("R1 room: content marked outdated goes before older content\n");
+    {
+        static const char *const files[2] = {"CONTENT/A1A1A1A1/500304E0", "CONTENT/B2B2B2B2/76697274"};
+        static const time_t times[2] = {1700000000, 1790000000};
+        char q[600];
+        sd_delete_content(); /* the trash of earlier cases would free the room by itself */
+        for (int i = 0; i < 2; i++)
+        {
+            sd_make_dirs(files[i]);
+            full(files[i], q);
+            FILE *w = fopen(q, "wb");
+            fputc(0, w);
+            fclose(w);
+            struct utimbuf u = {times[i], times[i]};
+            utime(q, &u);
+        }
+        sd_set_outdated(files[1], true);
+        static uint8_t work[4096];
+        host_free = 89000;
+        host_free_per_unlink = 2000;
+        sd_room(90000, 90000, NULL, work);
+        FILINFO fi;
+        CHECK(f_stat(files[1], &fi) != FR_OK, "the newer content marked outdated deleted");
+        CHECK(f_stat(files[0], &fi) == FR_OK, "the older content kept");
+        host_free = 90000;
+        host_free_per_unlink = 0;
+        f_unlink(files[0]);
     }
     printf("\n%d failure(s)\n", failures);
     return failures != 0;
