@@ -3010,7 +3010,7 @@ void cloud_init(void)
 
 void cloud_start(void)
 {
-    static StackType_t stack[TASK_STACK(1320)]; /* worst case 4376 B, 4224 B without a panic (make stackcheck) */
+    static StackType_t stack[TASK_STACK(1280)]; /* worst case 4384 B, 4232 B without a panic (make stackcheck) */
     static StaticTask_t tcb;
-    xTaskCreateStatic(task, "cloud", TASK_STACK(1320), NULL, 2, stack, &tcb);
+    xTaskCreateStatic(task, "cloud", TASK_STACK(1280), NULL, 2, stack, &tcb);
 }
