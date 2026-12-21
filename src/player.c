@@ -2066,6 +2066,14 @@ static bool prep_poll(bool *removed)
         figure_changed = figure_present; /* handled again after setup mode */
         return true;
     }
+    if (rc_stop)
+    {
+        /* command 67 while the content loads: as a removal, the download goes on */
+        rc_stop = false;
+        *removed = true;
+        log_event(EVT_PLAYBACK_STOPPED, NULL);
+        return true;
+    }
     if (figure_changed && !figures_held())
     {
         /* held back during an online round */
@@ -2514,7 +2522,7 @@ void player_switch_off(void)
 
 int player_remote_stop(void)
 {
-    if (!playing)
+    if (!playing && !preparing)
     {
         return PLAYER_RC_STATE;
     }
