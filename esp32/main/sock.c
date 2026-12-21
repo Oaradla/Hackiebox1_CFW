@@ -315,6 +315,13 @@ long sock_tls_connect(int16_t *s, uint32_t ip, uint16_t port, const char *ca)
     /* a peer that stops reading ends a send after 10 s (SOCK_AGAIN) */
     struct timeval tv = {.tv_sec = 10};
     lwip_setsockopt(t->fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    /* a connection the peer lost without a close (a restarted server) ends at the reset to a probe
+     * after 30 s of silence, or after 3 unanswered probes 10 s apart, instead of never or at a send's retries */
+    int keepalive = 1, idle = 30, interval = 10, count = 3;
+    lwip_setsockopt(t->fd, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof keepalive);
+    lwip_setsockopt(t->fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    lwip_setsockopt(t->fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof interval);
+    lwip_setsockopt(t->fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof count);
     /* the socket blocks, so the handshake returns WANT_READ only when
      * the server stayed silent for 10 s */
     set_timeout(t->fd, 10000);
