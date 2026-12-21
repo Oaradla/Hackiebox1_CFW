@@ -23,7 +23,8 @@ typedef enum
     CE_PROTOCOL,
     CE_TIMEOUT,
     CE_TRANSFER,
-    CE_CANCELLED, /* Wi-Fi change, cancelled */
+    CE_CANCELLED,  /* Wi-Fi change, cancelled */
+    CE_STREAM_END, /* the connection ended after the end of stream page */
 } cloud_error_t;
 
 /* Reads /cfw/config.txt; call once after the card is mounted,

@@ -1495,6 +1495,11 @@ static void download_watch(void)
     {
         return;
     }
+    if (d->error == CE_STREAM_END)
+    {
+        downloading = false; /* it holds the whole stream */
+        return;
+    }
     if (d->error == CE_RANGE)
     {
         /* the file goes to the trash after the playback, and
@@ -1669,6 +1674,14 @@ static void play_content(void)
         if (st.ending)
         {
             st.dead = true;
+            /* a stream is announced with more than it holds: its end of
+             * stream page ends it, before a block that never comes; the
+             * shuffled order goes on after the file's last chapter. */
+            if (!shuf.on && !jump_start)
+            {
+                ended = true;
+                break;
+            }
         }
         if (jump_start && read_pos == 2 * TAF_BLOCK)
         {

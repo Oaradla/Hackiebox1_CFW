@@ -1551,6 +1551,23 @@ static bool prepare(FIL *f, const char *path, uint32_t z, uint32_t o, const uint
     return true;
 }
 
+/* whether the last Ogg page in work, which it ends exactly, ends the stream */
+static bool block_ends_stream(void)
+{
+    unsigned pos = 0, flags = 0;
+    while (pos + 27 <= sizeof work && work[pos] == 'O')
+    {
+        unsigned len = 27 + work[pos + 26];
+        for (unsigned i = pos + 27; i < pos + 27 + work[pos + 26] && i < sizeof work; i++)
+        {
+            len += work[i];
+        }
+        flags = work[pos + 5];
+        pos += len;
+    }
+    return pos == sizeof work && (flags & 4);
+}
+
 static void content_download(const job_t *j)
 {
     cloud_download_t *d = &cloud_dl;
@@ -1684,7 +1701,13 @@ static void content_download(const job_t *j)
         r_net += tb - ta;
         if (n <= 0)
         {
-            if (!e)
+            /* a stream is announced with more than it holds: its connection ends after the block
+             * whose last page ends the stream, which work still holds, whatever the end reported */
+            if (!fill && pos > o && !(pos % sizeof work) && block_ends_stream())
+            {
+                e = CE_STREAM_END;
+            }
+            else if (!e)
             {
                 e = CE_TRANSFER;
             }
@@ -3010,7 +3033,7 @@ void cloud_init(void)
 
 void cloud_start(void)
 {
-    static StackType_t stack[TASK_STACK(1280)]; /* worst case 4384 B, 4232 B without a panic (make stackcheck) */
+    static StackType_t stack[TASK_STACK(1280)]; /* worst case 4392 B, 4240 B without a panic (make stackcheck) */
     static StaticTask_t tcb;
     xTaskCreateStatic(task, "cloud", TASK_STACK(1280), NULL, 2, stack, &tcb);
 }

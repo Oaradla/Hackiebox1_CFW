@@ -2286,6 +2286,47 @@ int main(int argc, char **argv)
         host_free_per_unlink = 0;
         f_unlink(files[0]);
     }
+    printf("S1 stream: the connection ends after the block whose last page ends the stream\n");
+    for (int eos = 1; eos >= 0; eos--)
+    {
+        /* a stream is announced with more than it holds: its header block, then one block of two
+         * Ogg pages, the second ending the stream (or not) exactly at the block's end */
+        static char ans[200 + 2 * 4096];
+        int hl = sprintf(ans, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", 40 * 4096);
+        FILE *hs = fopen(argv[2], "rb");
+        size_t got_header = fread(ans + hl, 1, 4096, hs);
+        fclose(hs);
+        uint8_t *b = (uint8_t *)ans + hl + 4096;
+        memset(b, 0, 4096);
+        memcpy(b, "OggS", 4);
+        b[26] = 15;
+        memset(b + 27, 255, 15);
+        uint8_t *p2 = b + 27 + 15 + 15 * 255;
+        memcpy(p2, "OggS", 4);
+        p2[5] = eos ? 0x04 : 0;
+        p2[26] = 1;
+        p2[27] = (uint8_t)(4096 - (p2 - b) - 28);
+        reset();
+        close_at_end = true;
+        serve(ans, hl + 2 * 4096);
+        chunk = 1400;
+        static const uint8_t uidS[8] = {0x55, 0x66, 0x77, 0x88, 0x50, 0x03, 0x04, 0xE0};
+        cloud_content(uidS, NULL, 0, 0);
+        job_t js;
+        xQueueReceive(queue, &js, 0);
+        dl_cancel = false;
+        content_download(&js);
+        if (eos)
+        {
+            CHECK(got_header == 4096 && cloud_dl.failed && cloud_dl.error == CE_STREAM_END && cloud_dl.pos == 8192,
+                  "ends with the end of the stream at %u (error %d)", cloud_dl.pos, cloud_dl.error);
+        }
+        else
+        {
+            CHECK(cloud_dl.failed && cloud_dl.error == CE_TRANSFER && cloud_dl.pos == 8192,
+                  "without that page a broken transfer at %u (error %d)", cloud_dl.pos, cloud_dl.error);
+        }
+    }
     printf("\n%d failure(s)\n", failures);
     return failures != 0;
 }
