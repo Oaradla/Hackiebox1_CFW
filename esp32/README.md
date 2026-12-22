@@ -4,8 +4,8 @@ The custom firmware for the Toniebox with the ESP32-S3 (board
 `TONIEBOX-ESP32` rev 1.6.C). It is the same firmware as the
 CC3200 one: every module in `../src/` is compiled here unchanged, this
 directory adds only the platform part (drivers, Wi-Fi, TLS, flash, slots).
-One function of the shared code is switched on only here, as the CC3200 has
-no memory left for it: content played from RAM (`CFW_RAM_STREAM`).
+One function of the shared code has more memory here than on the CC3200:
+content played from RAM (`CFW_RAM_STREAM`), with a longer buffer.
 
 Licence: GPL-3.0-or-later (`COPYING`), like the whole repository; ESP-IDF
 is Apache-2.0, which GPL-3.0 allows to combine with.

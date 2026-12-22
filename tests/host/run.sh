@@ -54,12 +54,12 @@ grep -q "pl: end at" $B/ram.log || { echo "FAIL: the RAM content did not play to
 grep -q "no jump in a RAM stream" $B/ram.log || { echo "FAIL: a chapter jump in a RAM stream"; exit 1; }
 grep -q "STUB RAM released" $B/ram.log || { echo "FAIL: the RAM not released"; exit 1; }
 [ -z "$(find $D/CONTENT -type f)" ] || { echo "FAIL: a file on the card"; find $D/CONTENT -type f; exit 1; }
-echo "== player: a RAM stream slower than the playback: it pauses and goes on with six blocks, not after each"
+echo "== player: a RAM stream slower than the playback: it pauses and goes on with two blocks, not after each"
 rm -rf $D && mkdir -p $D/CONTENT/D4C3B2A1
 CLOUD=ram:$TAF DLRATE=100 $B/player_test $D "0S,0P,60000R" > $B/ramslow.log
 grep "RAM dry\|pl: end at" $B/ramslow.log
 grep -q "pl: end at" $B/ramslow.log && grep -q "RAM dry" $B/ramslow.log || { echo "FAIL: the slow RAM stream did not play to its end"; exit 1; }
-grep "RAM dry" $B/ramslow.log | grep -v "the last" | awk '{for (i = 1; i < NF; i++) if ($i == "with" && $(i + 1) < 24576) exit 1}' || { echo "FAIL: it went on with less than six blocks"; exit 1; }
+grep "RAM dry" $B/ramslow.log | grep -v "the last" | awk '{for (i = 1; i < NF; i++) if ($i == "with" && $(i + 1) < 8192) exit 1}' || { echo "FAIL: it went on with less than two blocks"; exit 1; }
 echo "== player: slow download, read ahead into the lent memory, winding meanwhile"
 rm -rf $D && mkdir -p $D/CONTENT/D4C3B2A1
 CLOUD=dl:$TAF DLRATE=200 $B/player_test $D "0S,0P,2000F,3000B,40000R" > $B/readahead.log
@@ -166,6 +166,12 @@ echo "== cloud, ESP32 box"
 st=0; $B/cloud_esp32_test $B/ecard "$TAF" > $B/cloud_esp32.log || st=$?
 grep "^E\|ok:\|FAIL\|failure" $B/cloud_esp32.log
 [ $st = 0 ] || { echo "FAIL: cloud test ESP32 ($st)"; exit 1; }
+rm -rf $B/ccard && mkdir -p $B/ccard/CONTENT/D4C3B2A1 && cp "$TAF" $B/ccard/CONTENT/D4C3B2A1/500304E0
+gcc $SAN $DEF -DCFW_RAM_STREAM=1 -I$T/cloud/inc -Itests/host/inc -Isrc -Isrc/cc3200 -o $B/cloud_ram_test $T/cloud/harness.c src/cc3200/flashfs.c src/sdfiles.c src/taf.c src/clock.c
+echo "== cloud, CC3200 box with RAM streams"
+st=0; $B/cloud_ram_test $B/ccard "$TAF" > $B/cloud_ram.log || st=$?
+grep "^E\|ok:\|FAIL\|failure" $B/cloud_ram.log | sed -n '/^E/,$p'
+[ $st = 0 ] || { echo "FAIL: cloud test CC3200 with RAM streams ($st)"; exit 1; }
 gcc $SAN $DEF -I$T/rtnl -I$T/cloud/inc -Itests/host/inc -Isrc -Isrc/cc3200 -o $B/rtnl_test $T/rtnl/harness.c
 echo "== rtnl stream (frames)"
 $B/rtnl_test | od -An -tx1 | head -4

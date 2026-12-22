@@ -65,8 +65,21 @@ static union
         char req[512];
         uint32_t fresh[126]; /* fresh_t */
     } c;
+#if !CFW_RAM_STREAM || defined(CFW_ESP32)
     uint8_t ahead[TAF_BLOCK];
+#endif
 } share;
+#if CFW_RAM_STREAM && !defined(CFW_ESP32)
+/* The CC3200 has no heap: the ring of a RAM download (ram below). With the
+ * block that waits in work for room, four blocks are ahead of the player,
+ * 1.4 s at 96 kbit/s. The last one is also what the player reads ahead into
+ * during a download to the card; there is only one download at a time. */
+#define RAM_BLOCKS 3
+static uint8_t ring[RAM_BLOCKS][TAF_BLOCK] __attribute__((aligned(4)));
+#define ahead_block ring[RAM_BLOCKS - 1]
+#else
+#define ahead_block share.ahead
+#endif
 #define dl_buf share.c.dl_buf
 
 /* Figure events wait while an online round or a
@@ -1561,29 +1574,34 @@ static bool prepare(FIL *f, const char *path, uint32_t z, uint32_t o, const uint
 }
 
 #if CFW_RAM_STREAM
-/* The RAM download: the header block, then a ring of the latest blocks.
- * The download writes block b only once the player reads at or behind
- * block b - blocks + 1, so the player's block is never overwritten; the
- * download waits meanwhile and the server waits with it. */
+/* The RAM download: a ring of the latest blocks, the header block first.
+ * The download writes block b only once the player has taken block
+ * b - blocks; it waits meanwhile and the server waits with it. */
+#ifdef CFW_ESP32
 #define RAM_BLOCKS 32
-#define RAM_BLOCKS_MIN 8 /* more than the CLOUD_RAM_START blocks the player waits for */
+#define RAM_BLOCKS_MIN 8
+#else
+#define RAM_BLOCKS_MIN RAM_BLOCKS
+#endif
+/* the header and the blocks the player waits for */
+_Static_assert(RAM_BLOCKS_MIN >= 1 + CLOUD_RAM_START, "the player would never start");
 /* A download the player never takes the header of (the figure went before
  * the playback) gives up after this long: it would hold up the activity. */
 #define RAM_UNREAD_MS 10000
 static struct
 {
-    uint8_t *mem; /* header block, then the ring */
+    uint8_t *mem;
     unsigned blocks;
     uint8_t uid[8];
     volatile uint32_t end;  /* file offset behind the last byte held */
-    volatile uint32_t read; /* where the player reads; 0 until it took the header */
+    volatile uint32_t read; /* everything before it the player has taken */
     volatile bool busy;     /* the download writes mem */
     volatile bool released; /* the player is done with it */
 } ram;
 
 static uint8_t *ram_slot(uint32_t b)
 {
-    return ram.mem + TAF_BLOCK * (b ? 1 + (b - 1) % ram.blocks : 0);
+    return ram.mem + TAF_BLOCK * (b % ram.blocks);
 }
 
 /* the audio goes from memory too, not only out of reach */
@@ -1591,8 +1609,10 @@ static void ram_free(void)
 {
     if (ram.mem)
     {
-        memset(ram.mem, 0, TAF_BLOCK * (1 + ram.blocks));
+        memset(ram.mem, 0, TAF_BLOCK * ram.blocks);
+#ifdef CFW_ESP32
         free(ram.mem);
+#endif
     }
     ram.mem = NULL;
 }
@@ -1620,16 +1640,25 @@ static bool ram_begin(const uint8_t uid[8], uint32_t o)
     {
         ram_free();
     }
+#ifdef CFW_ESP32
     /* the largest ring the heap has room for, down to the smallest one the
      * player can start with: the server holds the longer buffer */
     for (ram.blocks = RAM_BLOCKS; !ram.mem && ram.blocks >= RAM_BLOCKS_MIN; ram.blocks /= 2)
     {
-        ram.mem = malloc(TAF_BLOCK * (1 + ram.blocks));
+        ram.mem = malloc(TAF_BLOCK * ram.blocks);
         if (ram.mem)
         {
             break;
         }
     }
+#else
+    /* still held: the player has not released the one before */
+    if (!ram.mem)
+    {
+        ram.mem = ring[0];
+        ram.blocks = RAM_BLOCKS;
+    }
+#endif
     if (!ram.mem)
     {
         debug_printf("cloud: no memory for a RAM download\n");
@@ -1637,8 +1666,7 @@ static bool ram_begin(const uint8_t uid[8], uint32_t o)
         return false;
     }
     memcpy(ram.uid, uid, 8);
-    ram.end = 0;
-    ram.read = 0;
+    ram.end = ram.read = 0;
     ram.released = false;
     /* a copy from before on the card goes, not into the trash */
     char path[32];
@@ -1648,13 +1676,12 @@ static bool ram_begin(const uint8_t uid[8], uint32_t o)
     return true;
 }
 
-/* n bytes at file offset off, the start of a block or the rest of block 0;
- * false when the download was cancelled while it waited for room, or
- * nobody plays it */
+/* n bytes at file offset off, the start of a block; false when the
+ * download was cancelled while it waited for room, or nobody plays it */
 static bool ram_put(uint32_t off, const uint8_t *data, unsigned n, uint32_t serial)
 {
     uint32_t b = off / TAF_BLOCK, t0 = tick_ms();
-    while (b && b >= ram.read / TAF_BLOCK + ram.blocks)
+    while (b >= ram.read / TAF_BLOCK + ram.blocks)
     {
         if (dl_cancel || cloud_dl.serial != serial)
         {
@@ -1663,7 +1690,7 @@ static bool ram_put(uint32_t off, const uint8_t *data, unsigned n, uint32_t seri
         if (!ram.read && tick_ms() - t0 >= RAM_UNREAD_MS)
         {
             debug_printf("cloud: RAM download without a player\n");
-            ram.released = true; /* ram_end() frees it */
+            ram.released = true; /* ram_end() clears it */
             return false;
         }
         monitor_mark(ACT_CLOUD);
@@ -1696,26 +1723,17 @@ int cloud_ram_read(uint32_t pos, uint8_t *buf, unsigned n)
     {
         return -1;
     }
-    CRITICAL_ENTER();
-    if (b)
-    {
-        ram.read = pos; /* before the copy: the download keeps this block */
-    }
-    else if (!ram.read)
-    {
-        ram.read = TAF_BLOCK;
-    }
     uint32_t end = ram.end;
-    CRITICAL_EXIT();
     if (pos + n > end)
     {
         return 0;
     }
-    if (b && b + ram.blocks <= (end - 1) / TAF_BLOCK)
+    if (b + ram.blocks <= (end - 1) / TAF_BLOCK)
     {
         return -1; /* overwritten by a later block */
     }
     memcpy(buf, ram_slot(b) + pos % TAF_BLOCK, n);
+    ram.read = pos + n; /* after the copy: the download may write the block again */
     return (int)n;
 }
 
@@ -1886,7 +1904,7 @@ static void content_download(const job_t *j)
      * for the network, in f_write and in the Opus decoder. */
     uint32_t r_net = 0, r_wr = 0, wr_max = 0, wr_slow = 0;
     player_decode_ms = 0;
-    player_ahead_begin(share.ahead);
+    player_ahead_begin(in_ram ? NULL : ahead_block);
     unsigned fill = 0; /* bytes in work from pos - fill on, not yet written */
     while (pos < z)
     {
