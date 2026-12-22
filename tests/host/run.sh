@@ -16,7 +16,7 @@ rm -f $B/player.failed
 pt() { $B/player_test "$@" || { echo "FAIL: player_test $* ($?)"; touch $B/player.failed; }; }
 SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g -O1 -w -Uunix -DCFW_DEBUG=2"
 DEF="-DCFW_BUILD_TIME=1791775993u -DCFW_REVISION=\"test\" -DCFW_VERSION=\"0.1.0\" -DCFW_BUILD_DATE=\"x\""
-gcc $SAN $DEF -DFIXED_POINT -DDISABLE_FLOAT_API -DOPUS_BUILD -DVAR_ARRAYS -DHAVE_LRINTF -I$T/player/inc -Itests/host/inc -Isrc -Isrc/cc3200 -I$O/include -I$O/celt -I$O/silk -I$O \
+gcc $SAN $DEF -DCFW_RAM_STREAM=1 -DFIXED_POINT -DDISABLE_FLOAT_API -DOPUS_BUILD -DVAR_ARRAYS -DHAVE_LRINTF -I$T/player/inc -Itests/host/inc -Isrc -Isrc/cc3200 -I$O/include -I$O/celt -I$O/silk -I$O \
   -o $B/player_test $T/player/harness.c src/player.c src/gres.c src/sfx.c src/xplay.c src/ext.c src/crc32.c src/taf.c $O/celt/bands.c $O/celt/celt.c $O/celt/celt_decoder.c $O/celt/cwrs.c \
   $O/celt/entcode.c $O/celt/entdec.c $O/celt/entenc.c $O/celt/kiss_fft.c $O/celt/laplace.c $O/celt/mathops.c $O/celt/mdct.c \
   $O/celt/modes.c $O/celt/pitch.c $O/celt/celt_lpc.c $O/celt/quant_bands.c $O/celt/rate.c $O/celt/vq.c $O/src/opus.c \
@@ -46,6 +46,20 @@ grep "STUB cloud_content\|sound prompt" $B/nojoin.log
 grep -q "^\[  50[0-9][0-9]\] STUB cloud_content .* fails" $B/nojoin.log || { echo "FAIL: no bounded wait for the connection"; exit 1; }
 IDLETIME=1 JOIN_MS=60000 $B/player_test $D "0S,0P,2000R,8000R" > $B/joinrm.log
 grep -q "STUB cloud_content" $B/joinrm.log && { echo "FAIL: content requested after the removal"; exit 1; }
+echo "== player: content with no-store plays from RAM: nothing on the card, no jump, memory released"
+rm -rf $D && mkdir -p $D/CONTENT/D4C3B2A1
+CLOUD=ram:$TAF DLRATE=2000 $B/player_test $D "0S,0P,2000F,30000R" > $B/ram.log
+grep "into RAM\|download done\|RAM\|pl: end at\|pl: play" $B/ram.log
+grep -q "pl: end at" $B/ram.log || { echo "FAIL: the RAM content did not play to its end"; exit 1; }
+grep -q "no jump in a RAM stream" $B/ram.log || { echo "FAIL: a chapter jump in a RAM stream"; exit 1; }
+grep -q "STUB RAM released" $B/ram.log || { echo "FAIL: the RAM not released"; exit 1; }
+[ -z "$(find $D/CONTENT -type f)" ] || { echo "FAIL: a file on the card"; find $D/CONTENT -type f; exit 1; }
+echo "== player: a RAM stream slower than the playback: it pauses and goes on with six blocks, not after each"
+rm -rf $D && mkdir -p $D/CONTENT/D4C3B2A1
+CLOUD=ram:$TAF DLRATE=100 $B/player_test $D "0S,0P,60000R" > $B/ramslow.log
+grep "RAM dry\|pl: end at" $B/ramslow.log
+grep -q "pl: end at" $B/ramslow.log && grep -q "RAM dry" $B/ramslow.log || { echo "FAIL: the slow RAM stream did not play to its end"; exit 1; }
+grep "RAM dry" $B/ramslow.log | grep -v "the last" | awk '{for (i = 1; i < NF; i++) if ($i == "with" && $(i + 1) < 24576) exit 1}' || { echo "FAIL: it went on with less than six blocks"; exit 1; }
 echo "== player: slow download, read ahead into the lent memory, winding meanwhile"
 rm -rf $D && mkdir -p $D/CONTENT/D4C3B2A1
 CLOUD=dl:$TAF DLRATE=200 $B/player_test $D "0S,0P,2000F,3000B,40000R" > $B/readahead.log
@@ -147,7 +161,7 @@ st=0; $B/cloud_test $B/ccard "$TAF" > $B/cloud.log || st=$?
 grep "^T\|ok:\|FAIL\|failure" $B/cloud.log
 [ $st = 0 ] || { echo "FAIL: cloud test ($st)"; exit 1; }
 rm -rf $B/ecard && mkdir -p $B/ecard/CONTENT/D4C3B2A1 && cp "$TAF" $B/ecard/CONTENT/D4C3B2A1/500304E0
-gcc $SAN $DEF -DCFW_ESP32=1 -I$T/cloud/inc -Itests/host/inc -Isrc -Isrc/cc3200 -o $B/cloud_esp32_test $T/cloud/harness.c src/cc3200/flashfs.c src/sdfiles.c src/taf.c src/clock.c
+gcc $SAN $DEF -DCFW_ESP32=1 -DCFW_RAM_STREAM=1 -I$T/cloud/inc -Itests/host/inc -Isrc -Isrc/cc3200 -o $B/cloud_esp32_test $T/cloud/harness.c src/cc3200/flashfs.c src/sdfiles.c src/taf.c src/clock.c
 echo "== cloud, ESP32 box"
 st=0; $B/cloud_esp32_test $B/ecard "$TAF" > $B/cloud_esp32.log || st=$?
 grep "^E\|ok:\|FAIL\|failure" $B/cloud_esp32.log

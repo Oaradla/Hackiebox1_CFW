@@ -391,6 +391,9 @@ typedef struct
     bool has_range;
     uint32_t range_first;
     uint32_t body_left;
+#if CFW_RAM_STREAM
+    bool no_store; /* Cache-Control: no-store */
+#endif
 } conn_t;
 
 /* Called between network operations, at least once per second (receive
@@ -739,6 +742,12 @@ static cloud_error_t read_head(conn_t *c)
     const char *cl = header_line(h, "Content-Length: ");
     c->length = cl ? parse_length(cl, &bad) : 0;
     c->length_bad = bad;
+#if CFW_RAM_STREAM
+    const char *cc = header_line(h, "Cache-Control: ");
+    const char *cc_end = cc ? strstr(cc, "\r\n") : NULL;
+    const char *ns = cc ? strstr(cc, "no-store") : NULL;
+    c->no_store = ns && (!cc_end || ns < cc_end);
+#endif
     const char *cr = header_line(h, "Content-Range: bytes ");
     c->has_range = cr != NULL;
     c->range_first = 0;
@@ -1551,6 +1560,178 @@ static bool prepare(FIL *f, const char *path, uint32_t z, uint32_t o, const uint
     return true;
 }
 
+#if CFW_RAM_STREAM
+/* The RAM download: the header block, then a ring of the latest blocks.
+ * The download writes block b only once the player reads at or behind
+ * block b - blocks + 1, so the player's block is never overwritten; the
+ * download waits meanwhile and the server waits with it. */
+#define RAM_BLOCKS 32
+#define RAM_BLOCKS_MIN 8 /* more than the CLOUD_RAM_START blocks the player waits for */
+/* A download the player never takes the header of (the figure went before
+ * the playback) gives up after this long: it would hold up the activity. */
+#define RAM_UNREAD_MS 10000
+static struct
+{
+    uint8_t *mem; /* header block, then the ring */
+    unsigned blocks;
+    uint8_t uid[8];
+    volatile uint32_t end;  /* file offset behind the last byte held */
+    volatile uint32_t read; /* where the player reads; 0 until it took the header */
+    volatile bool busy;     /* the download writes mem */
+    volatile bool released; /* the player is done with it */
+} ram;
+
+static uint8_t *ram_slot(uint32_t b)
+{
+    return ram.mem + TAF_BLOCK * (b ? 1 + (b - 1) % ram.blocks : 0);
+}
+
+/* the audio goes from memory too, not only out of reach */
+static void ram_free(void)
+{
+    if (ram.mem)
+    {
+        memset(ram.mem, 0, TAF_BLOCK * (1 + ram.blocks));
+        free(ram.mem);
+    }
+    ram.mem = NULL;
+}
+
+/* the RAM download of uid from offset o: a new one at 0, else the one held */
+static bool ram_begin(const uint8_t uid[8], uint32_t o)
+{
+    CRITICAL_ENTER();
+    bool cont = o && ram.mem && !ram.released && !memcmp(ram.uid, uid, 8) && o <= ram.end &&
+                (o / TAF_BLOCK) + ram.blocks > (ram.end - 1) / TAF_BLOCK;
+    bool mine = ram.mem && !cont && (ram.released || !o);
+    ram.busy = cont || !o;
+    CRITICAL_EXIT();
+    if (cont)
+    {
+        ram.end = o; /* written again from there */
+        return true;
+    }
+    if (o)
+    {
+        debug_printf("cloud: RAM does not hold %lu\n", (unsigned long)o);
+        return false;
+    }
+    if (mine)
+    {
+        ram_free();
+    }
+    /* the largest ring the heap has room for, down to the smallest one the
+     * player can start with: the server holds the longer buffer */
+    for (ram.blocks = RAM_BLOCKS; !ram.mem && ram.blocks >= RAM_BLOCKS_MIN; ram.blocks /= 2)
+    {
+        ram.mem = malloc(TAF_BLOCK * (1 + ram.blocks));
+        if (ram.mem)
+        {
+            break;
+        }
+    }
+    if (!ram.mem)
+    {
+        debug_printf("cloud: no memory for a RAM download\n");
+        ram.busy = false;
+        return false;
+    }
+    memcpy(ram.uid, uid, 8);
+    ram.end = 0;
+    ram.read = 0;
+    ram.released = false;
+    /* a copy from before on the card goes, not into the trash */
+    char path[32];
+    sd_content_path(uid, path);
+    f_unlink(path);
+    debug_verbose("cloud: RAM download, %u blocks\n", ram.blocks);
+    return true;
+}
+
+/* n bytes at file offset off, the start of a block or the rest of block 0;
+ * false when the download was cancelled while it waited for room, or
+ * nobody plays it */
+static bool ram_put(uint32_t off, const uint8_t *data, unsigned n, uint32_t serial)
+{
+    uint32_t b = off / TAF_BLOCK, t0 = tick_ms();
+    while (b && b >= ram.read / TAF_BLOCK + ram.blocks)
+    {
+        if (dl_cancel || cloud_dl.serial != serial)
+        {
+            return false;
+        }
+        if (!ram.read && tick_ms() - t0 >= RAM_UNREAD_MS)
+        {
+            debug_printf("cloud: RAM download without a player\n");
+            ram.released = true; /* ram_end() frees it */
+            return false;
+        }
+        monitor_mark(ACT_CLOUD);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    memcpy(ram_slot(b) + off % TAF_BLOCK, data, n);
+    CRITICAL_ENTER();
+    ram.end = off + n;
+    CRITICAL_EXIT();
+    return true;
+}
+
+/* the download no longer writes the memory */
+static void ram_end(void)
+{
+    CRITICAL_ENTER();
+    ram.busy = false;
+    bool mine = ram.released;
+    CRITICAL_EXIT();
+    if (mine)
+    {
+        ram_free();
+    }
+}
+
+int cloud_ram_read(uint32_t pos, uint8_t *buf, unsigned n)
+{
+    uint32_t b = pos / TAF_BLOCK;
+    if (!ram.mem || ram.released)
+    {
+        return -1;
+    }
+    CRITICAL_ENTER();
+    if (b)
+    {
+        ram.read = pos; /* before the copy: the download keeps this block */
+    }
+    else if (!ram.read)
+    {
+        ram.read = TAF_BLOCK;
+    }
+    uint32_t end = ram.end;
+    CRITICAL_EXIT();
+    if (pos + n > end)
+    {
+        return 0;
+    }
+    if (b && b + ram.blocks <= (end - 1) / TAF_BLOCK)
+    {
+        return -1; /* overwritten by a later block */
+    }
+    memcpy(buf, ram_slot(b) + pos % TAF_BLOCK, n);
+    return (int)n;
+}
+
+void cloud_ram_release(void)
+{
+    CRITICAL_ENTER();
+    ram.released = true;
+    bool mine = !ram.busy;
+    CRITICAL_EXIT();
+    if (mine)
+    {
+        ram_free();
+    }
+}
+#endif
+
 /* whether the last Ogg page in work, which it ends exactly, ends the stream */
 static bool block_ends_stream(void)
 {
@@ -1657,18 +1838,37 @@ static void content_download(const job_t *j)
     char path[32];
     sd_content_path(j->uid, path);
     static FIL f;
-    file_open = true;
-    if (!prepare(&f, path, z, o, j->uid))
+#if CFW_RAM_STREAM
+    /* content the server must not see on the card: into RAM only */
+    bool in_ram = c.no_store;
+    if (in_ram && !ram_begin(j->uid, o))
     {
-        file_open = false;
         close_conn(&c);
         dl_end(serial, o ? CE_RANGE : CE_CANCELLED, session); /* a resume starts over */
         return;
+    }
+#else
+    /* the server sends no-store only to a box that reports the RAM streams */
+    const bool in_ram = false;
+#endif
+    if (!in_ram)
+    {
+        file_open = true;
+        if (!prepare(&f, path, z, o, j->uid))
+        {
+            file_open = false;
+            close_conn(&c);
+            dl_end(serial, o ? CE_RANGE : CE_CANCELLED, session); /* a resume starts over */
+            return;
+        }
     }
     CRITICAL_ENTER();
     if (d->serial == serial)
     {
         d->size = z;
+#if CFW_RAM_STREAM
+        d->ram = in_ram;
+#endif
     }
     CRITICAL_EXIT();
     dl_progress(serial, o, o & ~511u, false);
@@ -1719,11 +1919,26 @@ static void content_download(const job_t *j)
         {
             continue;
         }
-        UINT w;
-        player_write_begin();
+        UINT w = fill;
+        FRESULT fr = FR_OK;
         uint32_t tc = tick_ms();
-        FRESULT fr = f_write(&f, work, fill, &w);
-        player_write_end();
+#if CFW_RAM_STREAM
+        if (in_ram)
+        {
+            if (!ram_put(pos - fill, work, fill, serial))
+            {
+                fr = FR_DISK_ERR;
+                w = 0; /* nothing of it is held */
+            }
+        }
+        else
+#endif
+        {
+            player_write_begin();
+            tc = tick_ms();
+            fr = f_write(&f, work, fill, &w);
+            player_write_end();
+        }
         if (fr != FR_OK || w != fill)
         {
             debug_printf("cloud: write %s FAILED at %lu\n", path, (unsigned long)(pos - fill));
@@ -1743,12 +1958,22 @@ static void content_download(const job_t *j)
         /* FatFs writes a sector of the file buffer back only when the
          * next sector is begun (ff.c, f_write): the sector holding the
          * last byte written may still be in the buffer. */
-        dl_progress(serial, pos, (pos - 1) & ~511u, true);
+        dl_progress(serial, pos, in_ram ? pos : (pos - 1) & ~511u, true);
     }
     player_ahead_end(); /* share is the cloud activity's again */
     /* After a broken transfer the bytes already received are kept, so a
-     * resumed download starts behind them. */
-    if (fill)
+     * resumed download starts behind them. A RAM download resumes at the
+     * start of a block, only the very end of the content is a part. */
+    if (fill && in_ram)
+    {
+#if CFW_RAM_STREAM
+        if (pos != z || !ram_put(pos - fill, work, fill, serial))
+#endif
+        {
+            pos -= fill;
+        }
+    }
+    else if (fill)
     {
         UINT w = 0;
         player_write_begin();
@@ -1757,16 +1982,25 @@ static void content_download(const job_t *j)
         pos -= fill - (unsigned)w;
     }
     close_conn(&c);
-    f_close(&f);
+    if (!in_ram)
+    {
+        f_close(&f);
+    }
+#if CFW_RAM_STREAM
+    else
+    {
+        ram_end();
+    }
+#endif
     debug_verbose("cloud: rate net %lu wr %lu dec %lu ms, wr max %lu, %lu >= 50\n", (unsigned long)r_net,
                   (unsigned long)r_wr, (unsigned long)player_decode_ms, (unsigned long)wr_max, (unsigned long)wr_slow);
-    if (!e && pos == z)
+    if (!e && pos == z && !in_ram)
     {
         sd_set_outdated(path, false); /* complete: the mark set by prepare() goes */
     }
     debug_printf("cloud: download of %s %s at %lu of %lu, %lu ms\n", path, e ? "ended" : "complete",
                  (unsigned long)pos, (unsigned long)z, (unsigned long)(tick_ms() - t0));
-    if (e && pos <= 8192)
+    if (e && pos <= 8192 && !in_ram)
     {
         sd_trash(j->uid);
     }
@@ -1819,6 +2053,9 @@ void cloud_content(const uint8_t uid[8], const uint8_t *token, uint32_t offset, 
     d->done = d->failed = d->data = false;
     d->error = CE_OK;
     d->status = 0;
+#if CFW_RAM_STREAM
+    d->ram = rest && d->ram;
+#endif
     d->pos = d->readable = rest ? j.offset : 0;
     d->size = rest ? d->size : 0;
     memcpy(d->uid, uid, 8);

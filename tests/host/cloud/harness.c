@@ -6,11 +6,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 #include <utime.h>
+/* a heap with less room: allocations above heap_limit fail (0: no limit) */
+static size_t heap_limit;
+static void *test_malloc(size_t n)
+{
+    return heap_limit && n > heap_limit ? NULL : malloc(n);
+}
+#define malloc(n) test_malloc(n)
 #include "cloud.c"
+#undef malloc
 #include "ext.c"
 #include "crc32.c"
 #include "sha256.c"
@@ -77,7 +86,22 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *it, TickType_t t)
     return pdTRUE;
 }
 UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) { return q->head - q->tail; }
-void vTaskDelay(TickType_t t) { sim_ms += t; }
+#if CFW_RAM_STREAM
+/* a player that reads the RAM download one block per wait of the download */
+static bool ram_reader;
+static int ram_waits;
+#endif
+void vTaskDelay(TickType_t t)
+{
+    sim_ms += t;
+#if CFW_RAM_STREAM
+    if (ram_reader && ram.mem)
+    {
+        ram.read += TAF_BLOCK;
+        ram_waits++;
+    }
+#endif
+}
 TaskHandle_t xTaskCreateStatic(void (*f)(void *), const char *n, uint32_t d, void *p, UBaseType_t pr, StackType_t *s, StaticTask_t *tc)
 {
     (void)f;
@@ -1269,6 +1293,132 @@ int main(int argc, char **argv)
         xQueueReceive(queue, &got, 0);
         CHECK(h ? got.offset == 16384 && cloud_dl.readable == 16384 : got.offset == 0 && cloud_dl.readable == 0,
               "%s: %s", h ? "hello" : "no hello", h ? "from 16384" : "the whole content");
+    }
+
+    printf("E9 content with no-store: into a ring in RAM, never onto the card\n");
+    hello = 1;
+    {
+        FILE *src = fopen(argv[2], "rb");
+        fseek(src, 0, SEEK_END);
+        long z = ftell(src);
+        rewind(src);
+        char *file = malloc(z + 200);
+        int h = sprintf(file, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        fread(file + h, 1, z, src);
+        fclose(src);
+        static const uint8_t uidR[8] = {0x55, 0x22, 0x33, 0x44, 0x50, 0x03, 0x04, 0xE0};
+        /* a copy from before on the card is deleted, not moved into the trash */
+        mkdir(cardpath("/CONTENT"), 0755);
+        mkdir(cardpath("/CONTENT/55223344"), 0755);
+        char qr[600];
+        full("CONTENT/55223344/500304E0", qr);
+        FILE *old = fopen(qr, "wb");
+        fputs("old", old);
+        fclose(old);
+        reset();
+        serve(file, h + z);
+        ram_reader = true;
+        ram_waits = 0;
+        cloud_content(uidR, NULL, 0, 0);
+        job_t j;
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        ram_reader = false;
+        CHECK(cloud_dl.done && cloud_dl.ram && cloud_dl.pos == (uint32_t)z && cloud_dl.readable == (uint32_t)z,
+              "complete in RAM, %u of %ld", cloud_dl.pos, z);
+        CHECK(access(qr, F_OK) != 0, "nothing at the content path");
+        /* the trash is missing or empty: an empty one can be removed */
+        bool trash_empty = rmdir(cardpath("/TRASHCAN")) == 0 || errno == ENOENT;
+        CHECK(trash_empty, "nothing in the trash");
+        CHECK(ram_waits > 0 && ram.blocks == 32 && z > (long)(TAF_BLOCK * 33), "the ring of 32 blocks waited for the player (%d)", ram_waits);
+        uint8_t b[TAF_BLOCK];
+        CHECK(cloud_ram_read(0, b, TAF_BLOCK) == (int)TAF_BLOCK && !memcmp(b, file + h, TAF_BLOCK), "header block kept");
+        uint32_t last = ((uint32_t)z - 1) & ~(TAF_BLOCK - 1);
+        unsigned n = (unsigned)((uint32_t)z - last);
+        CHECK(cloud_ram_read(last, b, n) == (int)n && !memcmp(b, file + h + last, n), "last block equal");
+        CHECK(cloud_ram_read(TAF_BLOCK, b, TAF_BLOCK) == -1, "block 1 overwritten by a later one");
+        CHECK(cloud_ram_read((uint32_t)z, b, 1) == 0, "nothing behind the end yet");
+
+        printf("E10 a broken RAM download resumes within the ring, not before it\n");
+        reset();
+        long off = (long)last - 4 * TAF_BLOCK;
+        int h2 = sprintf(file, "HTTP/1.1 206 Partial\r\nContent-Length: %ld\r\nContent-Range: bytes %ld-%ld/%ld\r\nCache-Control: no-store\r\n\r\n",
+                         z - off, off, z - 1, z);
+        FILE *again = fopen(argv[2], "rb");
+        fseek(again, off, SEEK_SET);
+        fread(file + h2, 1, z - off, again);
+        fclose(again);
+        serve(file, h2 + z - off);
+        memcpy(cloud_dl.uid, uidR, 8);
+        cloud_dl.pos = (uint32_t)off;
+        cloud_content(uidR, NULL, (uint32_t)off, 1);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.done && cloud_dl.ram && access(qr, F_OK) != 0, "resumed from %ld in RAM", off);
+        reset();
+        int h3 = sprintf(file, "HTTP/1.1 206 Partial\r\nContent-Length: %ld\r\nContent-Range: bytes %u-%ld/%ld\r\nCache-Control: no-store\r\n\r\n",
+                         z - (long)TAF_BLOCK, TAF_BLOCK, z - 1, z);
+        serve(file, (size_t)h3); /* refused at the header */
+        cloud_dl.pos = TAF_BLOCK;
+        cloud_content(uidR, NULL, TAF_BLOCK, 1);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && cloud_dl.error == CE_RANGE, "block 1 no longer held: refused as a resume");
+
+        printf("E11 the player's release clears and frees the memory\n");
+        cloud_ram_release();
+        CHECK(ram.mem == NULL && cloud_ram_read(0, b, TAF_BLOCK) == -1, "freed");
+
+        /* the whole content again, for the case after the refused ones */
+        char *file13 = malloc(z + 200);
+        int h13 = sprintf(file13, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        src = fopen(argv[2], "rb");
+        fread(file13 + h13, 1, z, src);
+        fclose(src);
+
+        printf("E12 a heap without room for the full ring: a smaller one, none below 8 blocks\n");
+        src = fopen(argv[2], "rb");
+        h = sprintf(file, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        fread(file + h, 1, z, src);
+        fclose(src);
+        reset();
+        serve(file, h + z);
+        heap_limit = TAF_BLOCK * 10;
+        ram_reader = true;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        ram_reader = false;
+        CHECK(cloud_dl.done && ram.blocks == 8 && cloud_ram_read(last, b, n) == (int)n && !memcmp(b, file + h + last, n),
+              "complete through a ring of %u blocks", ram.blocks);
+        cloud_ram_release();
+        reset();
+        serve(file, h + z);
+        heap_limit = TAF_BLOCK * 8;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && !ram.mem && access(qr, F_OK) != 0, "no ring: failed, nothing on the card");
+        heap_limit = 0;
+
+        printf("E13 a RAM download nobody plays gives up and frees its memory\n");
+        reset();
+        serve(file13, h13 + z);
+        uint32_t t13 = sim_ms;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && !ram.mem && sim_ms - t13 >= RAM_UNREAD_MS && sim_ms - t13 < RAM_UNREAD_MS + 1000,
+              "given up after %u ms", sim_ms - t13);
+        CHECK(cloud_dl.readable == ram.blocks * TAF_BLOCK, "the ring was full, %u bytes", cloud_dl.readable);
+        free(file13);
+        free(file);
     }
 
     unlink(q);
