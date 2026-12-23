@@ -57,6 +57,7 @@ void debug_printf(const char *f, ...)
 /* --- records --- */
 static uint32_t rec_args[16][8];
 static unsigned rec_n, rec_len[16];
+static unsigned goodbyes; /* records 32265 */
 void log_arg_num(log_args_t *a, int32_t v)
 {
     memcpy(a->data + a->n, &v, 4);
@@ -65,6 +66,11 @@ void log_arg_num(log_args_t *a, int32_t v)
 void log_fn(uint8_t level, uint16_t group, uint16_t function, uint8_t variant, const log_args_t *a)
 {
     (void)variant;
+    if (level == LOG_INFO && group == 22 && function == 32265)
+    {
+        goodbyes++;
+        return;
+    }
     if (level != LOG_INFO || group != 22 || function != 32262 || rec_n >= 16)
     {
         return;
@@ -164,10 +170,12 @@ static int idle_case(uint16_t battery, uint16_t on_station, bool on)
         power_station_event(true);
     }
     uint32_t start = sim_ms;
+    goodbyes = 0;
     if (!setjmp(off))
     {
         run(25u * 3600 * 1000);
     }
+    CHECK(goodbyes == 1, "farewell record before the idle power-off");
     uint32_t s = (sim_ms - start) / 1000;
     uint32_t want = 60u * ((on ? on_station : battery) ? (on ? on_station : battery) : 10) + 1;
     CHECK(went_off && s >= want && s <= want + 1, "%s, minutes %u/%u: off after %u s (%u expected)",

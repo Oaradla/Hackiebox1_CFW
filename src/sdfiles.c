@@ -229,7 +229,7 @@ static bool oldest(char *found)
                 continue;
             }
             uint32_t age = sd_fat_time(b.fdate, b.ftime);
-            if (!age)
+            if (!age && !(b.fattrib & AM_HID))
             {
                 age = 0xFFFFFFFFu;
                 char p[40];
@@ -246,6 +246,10 @@ static bool oldest(char *found)
                     }
                     f_close(&f);
                 }
+            }
+            if (b.fattrib & AM_HID)
+            {
+                age = 0; /* marked outdated: goes first */
             }
             if (age < best)
             {

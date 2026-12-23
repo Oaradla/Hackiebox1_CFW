@@ -391,6 +391,9 @@ typedef struct
     bool has_range;
     uint32_t range_first;
     uint32_t body_left;
+#if CFW_RAM_STREAM
+    bool no_store; /* Cache-Control: no-store */
+#endif
 } conn_t;
 
 /* Called between network operations, at least once per second (receive
@@ -739,6 +742,12 @@ static cloud_error_t read_head(conn_t *c)
     const char *cl = header_line(h, "Content-Length: ");
     c->length = cl ? parse_length(cl, &bad) : 0;
     c->length_bad = bad;
+#if CFW_RAM_STREAM
+    const char *cc = header_line(h, "Cache-Control: ");
+    const char *cc_end = cc ? strstr(cc, "\r\n") : NULL;
+    const char *ns = cc ? strstr(cc, "no-store") : NULL;
+    c->no_store = ns && (!cc_end || ns < cc_end);
+#endif
     const char *cr = header_line(h, "Content-Range: bytes ");
     c->has_range = cr != NULL;
     c->range_first = 0;
@@ -1228,6 +1237,9 @@ static uint32_t current_version(unsigned id)
 }
 
 static bool update_checked;
+/* The update check runs while figures are free to play: a request for a
+ * figure ends it at its next step, and it is made again later. */
+static volatile bool update_cancel;
 
 /* Item 3: the body streamed into
  * the update module; true when the image is installed. */
@@ -1332,23 +1344,30 @@ static void update_check(uint32_t s)
         }
         conn_t c;
         uint32_t deadline = ids[i] == 6 ? 240000 : 60000;
-        cloud_error_t e = exchange(&c, s, deadline, NULL, "GET", path, extra, NULL, 0);
+        cloud_error_t e = exchange(&c, s, deadline, &update_cancel, "GET", path, extra, NULL, 0);
         if (!e && c.status == 200 && ids[i] == 3)
         {
+            /* the restart after it would end a playback: figures wait */
+            round_running = true;
             bool ok = install_image(&c);
+            round_running = false;
             close_conn(&c);
             debug_printf("cloud: image %s\n", ok ? "installed, restart follows" : "abandoned");
             if (!ok)
             {
                 ledui_request(LED_READY_IDLE); /* end the download pattern */
             }
-            return; /* installed: no further item; else none in this start */
+            break; /* installed: no further item; else none in this start */
         }
         close_conn(&c);
         if (e)
         {
-            return; /* no further item in this start */
+            break; /* no further item for now */
         }
+    }
+    if (update_cancel)
+    {
+        update_checked = false; /* made again when the box is idle */
     }
 }
 
@@ -1379,8 +1398,7 @@ typedef enum
 {
     JOB_ONLINE,
     JOB_CONTENT,
-    JOB_CLAIM,
-    JOB_UPDATE
+    JOB_CLAIM
 } job_kind_t;
 
 typedef struct
@@ -1551,6 +1569,195 @@ static bool prepare(FIL *f, const char *path, uint32_t z, uint32_t o, const uint
     return true;
 }
 
+#if CFW_RAM_STREAM
+/* The RAM download: the header block, then a ring of the latest blocks.
+ * The download writes block b only once the player reads at or behind
+ * block b - blocks + 1, so the player's block is never overwritten; the
+ * download waits meanwhile and the server waits with it. */
+#define RAM_BLOCKS 32
+#define RAM_BLOCKS_MIN 8 /* more than the CLOUD_RAM_START blocks the player waits for */
+/* A download the player never takes the header of (the figure went before
+ * the playback) gives up after this long: it would hold up the activity. */
+#define RAM_UNREAD_MS 10000
+static struct
+{
+    uint8_t *mem; /* header block, then the ring */
+    unsigned blocks;
+    uint8_t uid[8];
+    volatile uint32_t end;  /* file offset behind the last byte held */
+    volatile uint32_t read; /* where the player reads; 0 until it took the header */
+    volatile bool busy;     /* the download writes mem */
+    volatile bool released; /* the player is done with it */
+} ram;
+
+static uint8_t *ram_slot(uint32_t b)
+{
+    return ram.mem + TAF_BLOCK * (b ? 1 + (b - 1) % ram.blocks : 0);
+}
+
+/* the audio goes from memory too, not only out of reach */
+static void ram_free(void)
+{
+    if (ram.mem)
+    {
+        memset(ram.mem, 0, TAF_BLOCK * (1 + ram.blocks));
+        free(ram.mem);
+    }
+    ram.mem = NULL;
+}
+
+/* the RAM download of uid from offset o: a new one at 0, else the one held */
+static bool ram_begin(const uint8_t uid[8], uint32_t o)
+{
+    CRITICAL_ENTER();
+    bool cont = o && ram.mem && !ram.released && !memcmp(ram.uid, uid, 8) && o <= ram.end &&
+                (o / TAF_BLOCK) + ram.blocks > (ram.end - 1) / TAF_BLOCK;
+    bool mine = ram.mem && !cont && (ram.released || !o);
+    ram.busy = cont || !o;
+    CRITICAL_EXIT();
+    if (cont)
+    {
+        ram.end = o; /* written again from there */
+        return true;
+    }
+    if (o)
+    {
+        debug_printf("cloud: RAM does not hold %lu\n", (unsigned long)o);
+        return false;
+    }
+    if (mine)
+    {
+        ram_free();
+    }
+    /* the largest ring the heap has room for, down to the smallest one the
+     * player can start with: the server holds the longer buffer */
+    for (ram.blocks = RAM_BLOCKS; !ram.mem && ram.blocks >= RAM_BLOCKS_MIN; ram.blocks /= 2)
+    {
+        ram.mem = malloc(TAF_BLOCK * (1 + ram.blocks));
+        if (ram.mem)
+        {
+            break;
+        }
+    }
+    if (!ram.mem)
+    {
+        debug_printf("cloud: no memory for a RAM download\n");
+        ram.busy = false;
+        return false;
+    }
+    memcpy(ram.uid, uid, 8);
+    ram.end = 0;
+    ram.read = 0;
+    ram.released = false;
+    /* a copy from before on the card goes, not into the trash */
+    char path[32];
+    sd_content_path(uid, path);
+    f_unlink(path);
+    debug_verbose("cloud: RAM download, %u blocks\n", ram.blocks);
+    return true;
+}
+
+/* n bytes at file offset off, the start of a block or the rest of block 0;
+ * false when the download was cancelled while it waited for room, or
+ * nobody plays it */
+static bool ram_put(uint32_t off, const uint8_t *data, unsigned n, uint32_t serial)
+{
+    uint32_t b = off / TAF_BLOCK, t0 = tick_ms();
+    while (b && b >= ram.read / TAF_BLOCK + ram.blocks)
+    {
+        if (dl_cancel || cloud_dl.serial != serial)
+        {
+            return false;
+        }
+        if (!ram.read && tick_ms() - t0 >= RAM_UNREAD_MS)
+        {
+            debug_printf("cloud: RAM download without a player\n");
+            ram.released = true; /* ram_end() frees it */
+            return false;
+        }
+        monitor_mark(ACT_CLOUD);
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    memcpy(ram_slot(b) + off % TAF_BLOCK, data, n);
+    CRITICAL_ENTER();
+    ram.end = off + n;
+    CRITICAL_EXIT();
+    return true;
+}
+
+/* the download no longer writes the memory */
+static void ram_end(void)
+{
+    CRITICAL_ENTER();
+    ram.busy = false;
+    bool mine = ram.released;
+    CRITICAL_EXIT();
+    if (mine)
+    {
+        ram_free();
+    }
+}
+
+int cloud_ram_read(uint32_t pos, uint8_t *buf, unsigned n)
+{
+    uint32_t b = pos / TAF_BLOCK;
+    if (!ram.mem || ram.released)
+    {
+        return -1;
+    }
+    CRITICAL_ENTER();
+    if (b)
+    {
+        ram.read = pos; /* before the copy: the download keeps this block */
+    }
+    else if (!ram.read)
+    {
+        ram.read = TAF_BLOCK;
+    }
+    uint32_t end = ram.end;
+    CRITICAL_EXIT();
+    if (pos + n > end)
+    {
+        return 0;
+    }
+    if (b && b + ram.blocks <= (end - 1) / TAF_BLOCK)
+    {
+        return -1; /* overwritten by a later block */
+    }
+    memcpy(buf, ram_slot(b) + pos % TAF_BLOCK, n);
+    return (int)n;
+}
+
+void cloud_ram_release(void)
+{
+    CRITICAL_ENTER();
+    ram.released = true;
+    bool mine = !ram.busy;
+    CRITICAL_EXIT();
+    if (mine)
+    {
+        ram_free();
+    }
+}
+#endif
+
+/* whether the last Ogg page in work, which it ends exactly, ends the stream */
+static bool block_ends_stream(void)
+{
+    unsigned pos = 0, flags = 0;
+    while (pos + 27 <= sizeof work && work[pos] == 'O')
+    {
+        unsigned len = 27 + work[pos + 26];
+        for (unsigned i = pos + 27; i < pos + 27 + work[pos + 26] && i < sizeof work; i++)
+        {
+            len += work[i];
+        }
+        flags = work[pos + 5];
+        pos += len;
+    }
+    return pos == sizeof work && (flags & 4);
+}
+
 static void content_download(const job_t *j)
 {
     cloud_download_t *d = &cloud_dl;
@@ -1640,18 +1847,37 @@ static void content_download(const job_t *j)
     char path[32];
     sd_content_path(j->uid, path);
     static FIL f;
-    file_open = true;
-    if (!prepare(&f, path, z, o, j->uid))
+#if CFW_RAM_STREAM
+    /* content the server must not see on the card: into RAM only */
+    bool in_ram = c.no_store;
+    if (in_ram && !ram_begin(j->uid, o))
     {
-        file_open = false;
         close_conn(&c);
         dl_end(serial, o ? CE_RANGE : CE_CANCELLED, session); /* a resume starts over */
         return;
+    }
+#else
+    /* the server sends no-store only to a box that reports the RAM streams */
+    const bool in_ram = false;
+#endif
+    if (!in_ram)
+    {
+        file_open = true;
+        if (!prepare(&f, path, z, o, j->uid))
+        {
+            file_open = false;
+            close_conn(&c);
+            dl_end(serial, o ? CE_RANGE : CE_CANCELLED, session); /* a resume starts over */
+            return;
+        }
     }
     CRITICAL_ENTER();
     if (d->serial == serial)
     {
         d->size = z;
+#if CFW_RAM_STREAM
+        d->ram = in_ram;
+#endif
     }
     CRITICAL_EXIT();
     dl_progress(serial, o, o & ~511u, false);
@@ -1684,7 +1910,13 @@ static void content_download(const job_t *j)
         r_net += tb - ta;
         if (n <= 0)
         {
-            if (!e)
+            /* a stream is announced with more than it holds: its connection ends after the block
+             * whose last page ends the stream, which work still holds, whatever the end reported */
+            if (!fill && pos > o && !(pos % sizeof work) && block_ends_stream())
+            {
+                e = CE_STREAM_END;
+            }
+            else if (!e)
             {
                 e = CE_TRANSFER;
             }
@@ -1696,11 +1928,26 @@ static void content_download(const job_t *j)
         {
             continue;
         }
-        UINT w;
-        player_write_begin();
+        UINT w = fill;
+        FRESULT fr = FR_OK;
         uint32_t tc = tick_ms();
-        FRESULT fr = f_write(&f, work, fill, &w);
-        player_write_end();
+#if CFW_RAM_STREAM
+        if (in_ram)
+        {
+            if (!ram_put(pos - fill, work, fill, serial))
+            {
+                fr = FR_DISK_ERR;
+                w = 0; /* nothing of it is held */
+            }
+        }
+        else
+#endif
+        {
+            player_write_begin();
+            tc = tick_ms();
+            fr = f_write(&f, work, fill, &w);
+            player_write_end();
+        }
         if (fr != FR_OK || w != fill)
         {
             debug_printf("cloud: write %s FAILED at %lu\n", path, (unsigned long)(pos - fill));
@@ -1720,12 +1967,22 @@ static void content_download(const job_t *j)
         /* FatFs writes a sector of the file buffer back only when the
          * next sector is begun (ff.c, f_write): the sector holding the
          * last byte written may still be in the buffer. */
-        dl_progress(serial, pos, (pos - 1) & ~511u, true);
+        dl_progress(serial, pos, in_ram ? pos : (pos - 1) & ~511u, true);
     }
     player_ahead_end(); /* share is the cloud activity's again */
     /* After a broken transfer the bytes already received are kept, so a
-     * resumed download starts behind them. */
-    if (fill)
+     * resumed download starts behind them. A RAM download resumes at the
+     * start of a block, only the very end of the content is a part. */
+    if (fill && in_ram)
+    {
+#if CFW_RAM_STREAM
+        if (pos != z || !ram_put(pos - fill, work, fill, serial))
+#endif
+        {
+            pos -= fill;
+        }
+    }
+    else if (fill)
     {
         UINT w = 0;
         player_write_begin();
@@ -1734,16 +1991,25 @@ static void content_download(const job_t *j)
         pos -= fill - (unsigned)w;
     }
     close_conn(&c);
-    f_close(&f);
+    if (!in_ram)
+    {
+        f_close(&f);
+    }
+#if CFW_RAM_STREAM
+    else
+    {
+        ram_end();
+    }
+#endif
     debug_verbose("cloud: rate net %lu wr %lu dec %lu ms, wr max %lu, %lu >= 50\n", (unsigned long)r_net,
                   (unsigned long)r_wr, (unsigned long)player_decode_ms, (unsigned long)wr_max, (unsigned long)wr_slow);
-    if (!e && pos == z)
+    if (!e && pos == z && !in_ram)
     {
         sd_set_outdated(path, false); /* complete: the mark set by prepare() goes */
     }
     debug_printf("cloud: download of %s %s at %lu of %lu, %lu ms\n", path, e ? "ended" : "complete",
                  (unsigned long)pos, (unsigned long)z, (unsigned long)(tick_ms() - t0));
-    if (e && pos <= 8192)
+    if (e && pos <= 8192 && !in_ram)
     {
         sd_trash(j->uid);
     }
@@ -1792,10 +2058,14 @@ void cloud_content(const uint8_t uid[8], const uint8_t *token, uint32_t offset, 
      * or sees the flag (the running one stops at its next check). */
     j.serial = ++d->serial;
     dl_cancel = true;
+    update_cancel = true;
     d->active = true;
     d->done = d->failed = d->data = false;
     d->error = CE_OK;
     d->status = 0;
+#if CFW_RAM_STREAM
+    d->ram = rest && d->ram;
+#endif
     d->pos = d->readable = rest ? j.offset : 0;
     d->size = rest ? d->size : 0;
     memcpy(d->uid, uid, 8);
@@ -1851,6 +2121,7 @@ void cloud_claim(const uint8_t uid[8], const uint8_t *token)
         j.has_token = true;
         memcpy(j.token, token, 32);
     }
+    update_cancel = true; /* a figure plays */
     if (!queue || uxQueueMessagesWaiting(queue) || cloud_dl.active || job_running || round_running ||
         sync_running)
     {
@@ -2342,6 +2613,7 @@ void cloud_sync_request(bool user)
     CRITICAL_ENTER();
     sync_user |= user;
     sync_pending = true;
+    update_cancel = true;
     CRITICAL_EXIT();
 }
 
@@ -2670,52 +2942,74 @@ static void online_round(uint32_t s)
     if (ok)
     {
         net_cloud_state(s, 6);
-        if (!update_checked)
-        {
-            monitor_update_round(true); /* limit 40 s */
-            update_check(s);
-            monitor_update_round(false);
-        }
     }
 #endif
     log_round_done(s);
 }
 
-#ifdef CFW_ESP32
-/* the update check and the setup page once in a start, only
- * after the hello of an extension server, when the box is idle. */
-static void update_after_hello(void)
+/* The update check once in a start, when the box is idle.
+ * CC3200: after UPDATE_IDLE_MS without a figure. Each item takes a TLS
+ * connection of about 4.4 s, so in the online round the check held a placed
+ * figure for more than 20 s; the pause also lets the log connection and the
+ * freshness check go first.
+ * ESP32: with the setup page, only after the hello of an extension server. */
+#define UPDATE_IDLE_MS 15000
+static uint32_t update_busy_at;
+
+static bool update_possible(void)
 {
-    uint32_t s = net_session();
-    if (update_checked || !ext_hello_received() || !cfg.valid || !s || net_state() < 6 || player_busy() ||
-        cloud_dl.active || uxQueueMessagesWaiting(queue))
+    /* state 6: the time of this session applied */
+    return cfg.valid && net_session() && net_state() >= 6 && !player_busy() && !cloud_dl.active &&
+           !uxQueueMessagesWaiting(queue);
+}
+
+static void update_when_idle(void)
+{
+#ifdef CFW_ESP32
+    if (!ext_hello_received())
     {
         return;
     }
-    job_running = true;
+#else
+    if (player_busy())
+    {
+        update_busy_at = tick_ms();
+    }
+    if (tick_ms() - update_busy_at < UPDATE_IDLE_MS)
+    {
+        return;
+    }
+#endif
+    /* cleared first: a request made from here on sets it again */
+    update_cancel = false;
+    if (update_checked || !update_possible())
+    {
+        return;
+    }
+    uint32_t s = net_session();
     monitor_update_round(true); /* limit 40 s */
     update_check(s);
     monitor_update_round(false);
-    page_check(s);
-    job_running = false;
-}
+#ifdef CFW_ESP32
+    if (update_checked)
+    {
+        page_check(s);
+    }
 #endif
+}
 
 /* F12 command 73: the update check once more in this start,
  * when the box is idle and no API request is in progress; 0 when
  * scheduled, 1 otherwise. Does not block (log activity). */
 int cloud_remote_update_check(void)
 {
-    uint32_t s = net_session();
-    /* state 6: the time of this session applied, as before the check at
-     * start */
-    if (!queue || !cfg.valid || !s || net_state() < 6 || player_busy() || job_running || sync_running ||
-        cloud_dl.active || uxQueueMessagesWaiting(queue) || bootstate_trial_pending())
+    if (!queue || job_running || sync_running || bootstate_trial_pending() || !update_possible())
     {
         return 1;
     }
-    job_t j = {.kind = JOB_UPDATE, .session = s};
-    return xQueueSend(queue, &j, 0) == pdTRUE ? 0 : 1;
+    update_busy_at = tick_ms() - UPDATE_IDLE_MS; /* at once */
+    update_checked = false;
+    return 0;
 }
 
 /* --- certificate input --- */
@@ -2968,9 +3262,7 @@ static void task(void *arg)
             ext_hello_flush();
             log_post();
             maybe_sync();
-#ifdef CFW_ESP32
-            update_after_hello();
-#endif
+            update_when_idle();
             continue;
         }
         job_running = true;
@@ -2993,12 +3285,6 @@ static void task(void *arg)
         {
             claim(&j);
         }
-        else if (j.kind == JOB_UPDATE && j.session == net_session() && cfg.valid)
-        {
-            monitor_update_round(true);
-            update_check(j.session);
-            monitor_update_round(false);
-        }
         job_running = false;
     }
 }
@@ -3010,7 +3296,7 @@ void cloud_init(void)
 
 void cloud_start(void)
 {
-    static StackType_t stack[TASK_STACK(1320)]; /* worst case 4376 B, 4224 B without a panic (make stackcheck) */
+    static StackType_t stack[TASK_STACK(1256)]; /* worst case 4384 B, 4232 B without a panic (make stackcheck) */
     static StaticTask_t tcb;
-    xTaskCreateStatic(task, "cloud", TASK_STACK(1320), NULL, 2, stack, &tcb);
+    xTaskCreateStatic(task, "cloud", TASK_STACK(1256), NULL, 2, stack, &tcb);
 }

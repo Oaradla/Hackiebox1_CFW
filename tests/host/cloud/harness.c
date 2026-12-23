@@ -6,11 +6,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <time.h>
 #include <utime.h>
+/* a heap with less room: allocations above heap_limit fail (0: no limit) */
+static size_t heap_limit;
+static void *test_malloc(size_t n)
+{
+    return heap_limit && n > heap_limit ? NULL : malloc(n);
+}
+#define malloc(n) test_malloc(n)
 #include "cloud.c"
+#undef malloc
 #include "ext.c"
 #include "crc32.c"
 #include "sha256.c"
@@ -77,7 +86,22 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *it, TickType_t t)
     return pdTRUE;
 }
 UBaseType_t uxQueueMessagesWaiting(QueueHandle_t q) { return q->head - q->tail; }
-void vTaskDelay(TickType_t t) { sim_ms += t; }
+#if CFW_RAM_STREAM
+/* a player that reads the RAM download one block per wait of the download */
+static bool ram_reader;
+static int ram_waits;
+#endif
+void vTaskDelay(TickType_t t)
+{
+    sim_ms += t;
+#if CFW_RAM_STREAM
+    if (ram_reader && ram.mem)
+    {
+        ram.read += TAF_BLOCK;
+        ram_waits++;
+    }
+#endif
+}
 TaskHandle_t xTaskCreateStatic(void (*f)(void *), const char *n, uint32_t d, void *p, UBaseType_t pr, StackType_t *s, StaticTask_t *tc)
 {
     (void)f;
@@ -210,7 +234,8 @@ void log_fn(uint8_t level, uint16_t group, uint16_t function, uint8_t variant, c
         n_fn++;
     }
 }
-bool player_busy(void) { return false; }
+static bool playing;
+bool player_busy(void) { return playing; }
 uint32_t player_decode_ms;
 void player_write_begin(void) {}
 void player_write_end(void) {}
@@ -588,11 +613,18 @@ FRESULT f_stat(const char *p, FILINFO *fi)
     }
     return FR_OK;
 }
+static DWORD host_free = 90000;
+static DWORD host_free_per_unlink; /* clusters a deleted file frees, for the room procedure */
 FRESULT f_unlink(const char *p)
 {
     char q[600];
     full(p, q);
-    return (unlink(q) && rmdir(q)) ? FR_NO_FILE : FR_OK;
+    if (unlink(q) && rmdir(q))
+    {
+        return FR_NO_FILE;
+    }
+    host_free += host_free_per_unlink;
+    return FR_OK;
 }
 FRESULT f_rename(const char *a, const char *b)
 {
@@ -653,6 +685,13 @@ FRESULT f_readdir(DIR *d, FILINFO *fi)
     stat(q, &st);
     fi->fsize = st.st_size;
     fi->fattrib = S_ISDIR(st.st_mode) ? AM_DIR : 0;
+    for (int i = 0; i < n_hidden; i++)
+    {
+        if (!strcmp(hidden[i], q))
+        {
+            fi->fattrib |= AM_HID;
+        }
+    }
     struct tm tm;
     time_t mt = st.st_mtime;
     gmtime_r(&mt, &tm);
@@ -672,7 +711,7 @@ static FATFS host_fs = {64, 100000};
 FRESULT f_getfree(const char *p, DWORD *n, FATFS **fs)
 {
     (void)p;
-    *n = 90000;
+    *n = host_free;
     *fs = &host_fs;
     return FR_OK;
 }
@@ -1170,13 +1209,13 @@ int main(int argc, char **argv)
     reset();
     hello = false;
     update_checked = page_checked = false;
-    update_after_hello();
+    update_when_idle();
     CHECK(n_sent == 0, "no hello: no request");
     hello = true;
     serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
     serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
-    update_after_hello();
-    update_after_hello();
+    update_when_idle();
+    update_when_idle();
     char want[64];
     sprintf(want, "GET /v1/ota/3?cv=%u ", CFW_BUILD_TIME);
     CHECK(n_sent == 2 && !strncmp(sent[0], want, strlen(want)) && strstr(sent[1], "GET /v1/ota/7?cv=") == sent[1],
@@ -1255,6 +1294,132 @@ int main(int argc, char **argv)
         xQueueReceive(queue, &got, 0);
         CHECK(h ? got.offset == 16384 && cloud_dl.readable == 16384 : got.offset == 0 && cloud_dl.readable == 0,
               "%s: %s", h ? "hello" : "no hello", h ? "from 16384" : "the whole content");
+    }
+
+    printf("E9 content with no-store: into a ring in RAM, never onto the card\n");
+    hello = 1;
+    {
+        FILE *src = fopen(argv[2], "rb");
+        fseek(src, 0, SEEK_END);
+        long z = ftell(src);
+        rewind(src);
+        char *file = malloc(z + 200);
+        int h = sprintf(file, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        fread(file + h, 1, z, src);
+        fclose(src);
+        static const uint8_t uidR[8] = {0x55, 0x22, 0x33, 0x44, 0x50, 0x03, 0x04, 0xE0};
+        /* a copy from before on the card is deleted, not moved into the trash */
+        mkdir(cardpath("/CONTENT"), 0755);
+        mkdir(cardpath("/CONTENT/55223344"), 0755);
+        char qr[600];
+        full("CONTENT/55223344/500304E0", qr);
+        FILE *old = fopen(qr, "wb");
+        fputs("old", old);
+        fclose(old);
+        reset();
+        serve(file, h + z);
+        ram_reader = true;
+        ram_waits = 0;
+        cloud_content(uidR, NULL, 0, 0);
+        job_t j;
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        ram_reader = false;
+        CHECK(cloud_dl.done && cloud_dl.ram && cloud_dl.pos == (uint32_t)z && cloud_dl.readable == (uint32_t)z,
+              "complete in RAM, %u of %ld", cloud_dl.pos, z);
+        CHECK(access(qr, F_OK) != 0, "nothing at the content path");
+        /* the trash is missing or empty: an empty one can be removed */
+        bool trash_empty = rmdir(cardpath("/TRASHCAN")) == 0 || errno == ENOENT;
+        CHECK(trash_empty, "nothing in the trash");
+        CHECK(ram_waits > 0 && ram.blocks == 32 && z > (long)(TAF_BLOCK * 33), "the ring of 32 blocks waited for the player (%d)", ram_waits);
+        uint8_t b[TAF_BLOCK];
+        CHECK(cloud_ram_read(0, b, TAF_BLOCK) == (int)TAF_BLOCK && !memcmp(b, file + h, TAF_BLOCK), "header block kept");
+        uint32_t last = ((uint32_t)z - 1) & ~(TAF_BLOCK - 1);
+        unsigned n = (unsigned)((uint32_t)z - last);
+        CHECK(cloud_ram_read(last, b, n) == (int)n && !memcmp(b, file + h + last, n), "last block equal");
+        CHECK(cloud_ram_read(TAF_BLOCK, b, TAF_BLOCK) == -1, "block 1 overwritten by a later one");
+        CHECK(cloud_ram_read((uint32_t)z, b, 1) == 0, "nothing behind the end yet");
+
+        printf("E10 a broken RAM download resumes within the ring, not before it\n");
+        reset();
+        long off = (long)last - 4 * TAF_BLOCK;
+        int h2 = sprintf(file, "HTTP/1.1 206 Partial\r\nContent-Length: %ld\r\nContent-Range: bytes %ld-%ld/%ld\r\nCache-Control: no-store\r\n\r\n",
+                         z - off, off, z - 1, z);
+        FILE *again = fopen(argv[2], "rb");
+        fseek(again, off, SEEK_SET);
+        fread(file + h2, 1, z - off, again);
+        fclose(again);
+        serve(file, h2 + z - off);
+        memcpy(cloud_dl.uid, uidR, 8);
+        cloud_dl.pos = (uint32_t)off;
+        cloud_content(uidR, NULL, (uint32_t)off, 1);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.done && cloud_dl.ram && access(qr, F_OK) != 0, "resumed from %ld in RAM", off);
+        reset();
+        int h3 = sprintf(file, "HTTP/1.1 206 Partial\r\nContent-Length: %ld\r\nContent-Range: bytes %u-%ld/%ld\r\nCache-Control: no-store\r\n\r\n",
+                         z - (long)TAF_BLOCK, TAF_BLOCK, z - 1, z);
+        serve(file, (size_t)h3); /* refused at the header */
+        cloud_dl.pos = TAF_BLOCK;
+        cloud_content(uidR, NULL, TAF_BLOCK, 1);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && cloud_dl.error == CE_RANGE, "block 1 no longer held: refused as a resume");
+
+        printf("E11 the player's release clears and frees the memory\n");
+        cloud_ram_release();
+        CHECK(ram.mem == NULL && cloud_ram_read(0, b, TAF_BLOCK) == -1, "freed");
+
+        /* the whole content again, for the case after the refused ones */
+        char *file13 = malloc(z + 200);
+        int h13 = sprintf(file13, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        src = fopen(argv[2], "rb");
+        fread(file13 + h13, 1, z, src);
+        fclose(src);
+
+        printf("E12 a heap without room for the full ring: a smaller one, none below 8 blocks\n");
+        src = fopen(argv[2], "rb");
+        h = sprintf(file, "HTTP/1.1 200 OK\r\nContent-Length: %ld\r\nCache-Control: no-store\r\n\r\n", z);
+        fread(file + h, 1, z, src);
+        fclose(src);
+        reset();
+        serve(file, h + z);
+        heap_limit = TAF_BLOCK * 10;
+        ram_reader = true;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        ram_reader = false;
+        CHECK(cloud_dl.done && ram.blocks == 8 && cloud_ram_read(last, b, n) == (int)n && !memcmp(b, file + h + last, n),
+              "complete through a ring of %u blocks", ram.blocks);
+        cloud_ram_release();
+        reset();
+        serve(file, h + z);
+        heap_limit = TAF_BLOCK * 8;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && !ram.mem && access(qr, F_OK) != 0, "no ring: failed, nothing on the card");
+        heap_limit = 0;
+
+        printf("E13 a RAM download nobody plays gives up and frees its memory\n");
+        reset();
+        serve(file13, h13 + z);
+        uint32_t t13 = sim_ms;
+        cloud_content(uidR, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        dl_cancel = false;
+        content_download(&j);
+        CHECK(cloud_dl.failed && !ram.mem && sim_ms - t13 >= RAM_UNREAD_MS && sim_ms - t13 < RAM_UNREAD_MS + 1000,
+              "given up after %u ms", sim_ms - t13);
+        CHECK(cloud_dl.readable == ram.blocks * TAF_BLOCK, "the ring was full, %u bytes", cloud_dl.readable);
+        free(file13);
+        free(file);
     }
 
     unlink(q);
@@ -1538,14 +1703,154 @@ int main(int argc, char **argv)
         dl_cancel = false;
         CHECK(marks >= (int)((sim_ms - t0) / 1000), "%d marks in %u ms", marks, sim_ms - t0);
     }
-    printf("T5c online round: update round marked\n");
-    reset();
-    update_checked = false;
-    update_round = 0;
-    serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1791776107", 0);
-    serve("HTTP/1.1 503 x\r\n\r\n", 0);
-    online_round(1);
-    CHECK(update_checked && update_round == 0 && n_sent == 2, "update round begun and ended");
+    printf("T5c online round: the time only, figures free afterwards; the update check once the box was idle\n");
+    {
+        job_t left;
+        while (xQueueReceive(queue, &left, 0) == pdTRUE)
+        {
+        }
+        reset();
+        session = 1;
+        state = 4;
+        update_checked = false;
+        update_round = 0;
+        serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1791776107", 0);
+        online_round(1);
+        CHECK(n_sent == 1 && strstr(sent[0], "/v1/time") && !update_checked, "one request, check left for later");
+        state = 6;
+        playing = true;
+        update_when_idle();
+        playing = false;
+        sim_ms += UPDATE_IDLE_MS - 1;
+        update_when_idle();
+        CHECK(n_sent == 1, "nothing during a playback and within 15 s after it");
+        sim_ms += 1;
+        trial_pending = true;
+        update_when_idle();
+        trial_pending = false;
+        CHECK(n_sent == 1, "nothing while a trial start is unconfirmed");
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        update_when_idle();
+        update_when_idle();
+        CHECK(n_sent == 6 && update_checked && !update_round, "five items, once per start");
+    }
+    printf("T5d a figure during the update check: its request goes first, the check is made again\n");
+    for (int claims = 0; claims < 2; claims++)
+    {
+        static const uint8_t fig[8] = {0xE0, 4, 3, 0x50, 0xA1, 0xB2, 0xC3, 0xD4};
+        static int as_claim;
+        static bool held;
+        void place(int n)
+        {
+            if (n_sent == 2)
+            {
+                held |= cloud_holds_figures();
+                if (!uxQueueMessagesWaiting(queue))
+                {
+                    as_claim ? cloud_claim(fig, NULL) : cloud_content(fig, NULL, 0, 0);
+                }
+            }
+        }
+        as_claim = claims;
+        held = false;
+        reset();
+        update_checked = false;
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        recv_hook = place;
+        sim_ms += UPDATE_IDLE_MS;
+        update_when_idle();
+        recv_hook = NULL;
+        job_t got;
+        CHECK(n_sent == 2 && !update_checked && !held, "ended at item 5, figures not held (%d requests)", n_sent);
+        CHECK(xQueueReceive(queue, &got, 0) == pdTRUE && got.kind == (claims ? JOB_CLAIM : JOB_CONTENT), "%s waiting",
+              claims ? "claim" : "content request");
+        cloud_dl.active = false;
+        dl_cancel = false;
+        cloud_claim(fig, NULL);
+        reset();
+        update_when_idle();
+        CHECK(n_sent == 0 && !update_checked, "a request already waiting: no check");
+        xQueueReceive(queue, &got, 0);
+        reset();
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        update_when_idle();
+        CHECK(n_sent == 5 && update_checked, "made again completely");
+    }
+    printf("T5e an image: figures held while it is installed\n");
+    {
+        static char img[8000];
+        int hl = sprintf(img, "HTTP/1.1 200 OK\r\nContent-Length: 6000\r\n\r\n");
+        static int held, free_;
+        void look(int n)
+        {
+            if (up_begun)
+            {
+                cloud_holds_figures() ? held++ : free_++;
+            }
+        }
+        reset();
+        update_checked = update_cancel = false;
+        up_begun = up_aborted = up_finished = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        serve(img, hl + 6000);
+        recv_hook = look;
+        update_check(1);
+        recv_hook = NULL;
+        CHECK(held && !free_ && up_finished == 1 && !up_aborted && update_checked, "held and installed");
+        CHECK(!cloud_holds_figures(), "figures free again");
+        printf("T5f an image whose figure was requested at the last moment: nothing left behind, check made again\n");
+        void late(int n)
+        {
+            if (up_begun)
+            {
+                update_cancel = true;
+            }
+        }
+        reset();
+        update_checked = update_cancel = false;
+        up_begun = up_aborted = up_finished = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        serve(img, hl + 6000);
+        recv_hook = late;
+        update_check(1);
+        recv_hook = NULL;
+        CHECK(up_begun && up_aborted && !up_finished && !update_checked && !cloud_holds_figures(), "abandoned, left for later");
+        update_cancel = false;
+    }
+    printf("T5g a freshness check request ends the update check\n");
+    {
+        void sync(int n)
+        {
+            if (n_sent == 1)
+            {
+                cloud_sync_request(false);
+            }
+        }
+        reset();
+        update_checked = false;
+        serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        recv_hook = sync;
+        update_when_idle();
+        recv_hook = NULL;
+        CHECK(n_sent == 1 && !update_checked && sync_pending, "after the first item (%d requests)", n_sent);
+        sync_pending = update_cancel = false;
+    }
 
     printf("T6 freshness check: limit 1, LED dimmed, slap off, one mark\n");
     reset();
@@ -1977,7 +2282,12 @@ int main(int argc, char **argv)
         state = 4;
         CHECK(cloud_remote_update_check() == 1, "state 4 (time not applied): 1");
         state = 6;
-        CHECK(cloud_remote_update_check() == 0 && xQueueReceive(queue, &jj, 0) && jj.kind == JOB_UPDATE && jj.session == 1, "idle: scheduled");
+        update_checked = true;
+        CHECK(cloud_remote_update_check() == 0 && !update_checked, "idle: scheduled");
+        reset();
+        serve("HTTP/1.1 503 x\r\n\r\n", 0);
+        update_when_idle();
+        CHECK(n_sent == 1 && update_checked, "made at once, without the idle time");
         job_running = true;
         CHECK(cloud_remote_update_check() == 1, "request in progress: 1");
         job_running = false;
@@ -2242,6 +2552,76 @@ int main(int argc, char **argv)
         cloud_build_read();
         CHECK(cloud_build == CLOUD_BUILD, "no build block in that slot: 3.4.0");
         n_flash = 0;
+    }
+
+    printf("R1 room: content marked outdated goes before older content\n");
+    {
+        static const char *const files[2] = {"CONTENT/A1A1A1A1/500304E0", "CONTENT/B2B2B2B2/76697274"};
+        static const time_t times[2] = {1700000000, 1790000000};
+        char q[600];
+        sd_delete_content(); /* the trash of earlier cases would free the room by itself */
+        for (int i = 0; i < 2; i++)
+        {
+            sd_make_dirs(files[i]);
+            full(files[i], q);
+            FILE *w = fopen(q, "wb");
+            fputc(0, w);
+            fclose(w);
+            struct utimbuf u = {times[i], times[i]};
+            utime(q, &u);
+        }
+        sd_set_outdated(files[1], true);
+        static uint8_t work[4096];
+        host_free = 89000;
+        host_free_per_unlink = 2000;
+        sd_room(90000, 90000, NULL, work);
+        FILINFO fi;
+        CHECK(f_stat(files[1], &fi) != FR_OK, "the newer content marked outdated deleted");
+        CHECK(f_stat(files[0], &fi) == FR_OK, "the older content kept");
+        host_free = 90000;
+        host_free_per_unlink = 0;
+        f_unlink(files[0]);
+    }
+    printf("S1 stream: the connection ends after the block whose last page ends the stream\n");
+    for (int eos = 1; eos >= 0; eos--)
+    {
+        /* a stream is announced with more than it holds: its header block, then one block of two
+         * Ogg pages, the second ending the stream (or not) exactly at the block's end */
+        static char ans[200 + 2 * 4096];
+        int hl = sprintf(ans, "HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", 40 * 4096);
+        FILE *hs = fopen(argv[2], "rb");
+        size_t got_header = fread(ans + hl, 1, 4096, hs);
+        fclose(hs);
+        uint8_t *b = (uint8_t *)ans + hl + 4096;
+        memset(b, 0, 4096);
+        memcpy(b, "OggS", 4);
+        b[26] = 15;
+        memset(b + 27, 255, 15);
+        uint8_t *p2 = b + 27 + 15 + 15 * 255;
+        memcpy(p2, "OggS", 4);
+        p2[5] = eos ? 0x04 : 0;
+        p2[26] = 1;
+        p2[27] = (uint8_t)(4096 - (p2 - b) - 28);
+        reset();
+        close_at_end = true;
+        serve(ans, hl + 2 * 4096);
+        chunk = 1400;
+        static const uint8_t uidS[8] = {0x55, 0x66, 0x77, 0x88, 0x50, 0x03, 0x04, 0xE0};
+        cloud_content(uidS, NULL, 0, 0);
+        job_t js;
+        xQueueReceive(queue, &js, 0);
+        dl_cancel = false;
+        content_download(&js);
+        if (eos)
+        {
+            CHECK(got_header == 4096 && cloud_dl.failed && cloud_dl.error == CE_STREAM_END && cloud_dl.pos == 8192,
+                  "ends with the end of the stream at %u (error %d)", cloud_dl.pos, cloud_dl.error);
+        }
+        else
+        {
+            CHECK(cloud_dl.failed && cloud_dl.error == CE_TRANSFER && cloud_dl.pos == 8192,
+                  "without that page a broken transfer at %u (error %d)", cloud_dl.pos, cloud_dl.error);
+        }
     }
     printf("\n%d failure(s)\n", failures);
     return failures != 0;

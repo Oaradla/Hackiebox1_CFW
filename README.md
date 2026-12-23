@@ -122,8 +122,12 @@ and stacks share the 240 KB from 0x20004000; the 16 KB below it hold the
 no-init buffers (section `.lowram`) once the handover record is read. Current
 build: about 160 KB code, 98 KB data and stacks (Opus decoder state 17.9 KB,
 player stack 20 KB for the Opus worst case of packet-loss concealment, log
-buffer 6.9 KB), about 1.6 KB left above the 1.75 KB main stack. Every further
-feature has to pay for itself in SRAM.
+buffer 6.9 KB), and nothing left: the 1.75 KB main stack ends exactly at the
+end of the SRAM (`__bss_end` 0x2003F900 + 0x700). Every further feature has to
+pay for itself in SRAM; the RAM streams (`CFW_RAM_STREAM`) are therefore built
+for the ESP32 only. `arm-none-eabi-nm build/cfw.elf | grep __bss_end` shows
+the current end, and the link stops with "SRAM overflow" when it no longer
+fits.
 
 ### Release package
 

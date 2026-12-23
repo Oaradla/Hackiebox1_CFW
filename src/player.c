@@ -458,6 +458,14 @@ static bool backlog_playing;           /* late positions may still be reported d
 
 static void read_ahead(void);
 
+#if CFW_RAM_STREAM
+/* the content plays from the RAM download (cloud_ram_read), never from
+ * the card: no file, no jumps, no resume position */
+static bool ram_playing;
+#else
+#define ram_playing false
+#endif
+
 static void emit(const int16_t *s, unsigned frames)
 {
     while (frames && !stop_request)
@@ -831,6 +839,11 @@ static int current_chapter(void)
  * box was heard to play the chime). */
 static bool jump_to(uint32_t offset, const char *what)
 {
+    if (ram_playing)
+    {
+        debug_printf("pl: no jump in a RAM stream (%s)\n", what);
+        return false;
+    }
     if (downloading && !cloud_dl.done && (uint64_t)offset + TAF_BLOCK > cloud_dl.readable)
     {
         debug_printf("pl: jump %lu not loaded (%lu) (6218)\n", (unsigned long)offset,
@@ -1291,6 +1304,44 @@ static void wait_language_chapter(void)
     }
 }
 
+#if CFW_RAM_STREAM
+/* read_block() of a RAM stream: waits for the block while the download
+ * runs, 30 s at most; the playback pauses meanwhile, and goes on only with
+ * as many blocks as it started with, not to stop again after each. */
+static int read_ram(uint32_t n)
+{
+    uint32_t t0 = tick_ms(), need = read_pos + n;
+    for (;;)
+    {
+        int r = cloud_dl.readable >= need || !downloading ? cloud_ram_read(read_pos, block, n) : 0;
+        if (r)
+        {
+            return r;
+        }
+        if (!downloading)
+        {
+            return 0; /* the download ended before it: the content ends */
+        }
+        need = size - read_pos < CLOUD_RAM_START * TAF_BLOCK ? size : read_pos + CLOUD_RAM_START * TAF_BLOCK;
+        if (tick_ms() - t0 >= 30000)
+        {
+            debug_printf("pl: block %lu not in RAM (%lu), end\n", (unsigned long)read_pos,
+                         (unsigned long)cloud_dl.pos);
+            dl_starved = true;
+            return -1;
+        }
+        monitor_mark(ACT_SD);
+        download_watch();
+        poll_events();
+        if (stop_request)
+        {
+            return -1;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+#endif
+
 /* Reads the block at read_pos into block; its length, 0 at the end, -1 on
  * an error. */
 static int read_block(void)
@@ -1310,6 +1361,12 @@ static int read_block(void)
         return -1;
     }
     uint32_t n = size - read_pos < TAF_BLOCK ? size - read_pos : TAF_BLOCK;
+#if CFW_RAM_STREAM
+    if (ram_playing)
+    {
+        return read_ram(n);
+    }
+#endif
     if (downloading && read_pos + n > cloud_dl.readable && !cloud_dl.done)
     {
         /* a block the download has not written completely
@@ -1495,6 +1552,11 @@ static void download_watch(void)
     {
         return;
     }
+    if (d->error == CE_STREAM_END)
+    {
+        downloading = false; /* it holds the whole stream */
+        return;
+    }
     if (d->error == CE_RANGE)
     {
         /* the file goes to the trash after the playback, and
@@ -1530,7 +1592,7 @@ static void error_indication(int prompt);
  * outdated. Not for a file the download still writes. */
 static void invalid_block(uint32_t x)
 {
-    if (prompt_mode || downloading)
+    if (prompt_mode || downloading || ram_playing)
     {
         return;
     }
@@ -1559,14 +1621,17 @@ static void play_content(void)
     out = NULL;
     read_pos = TAF_BLOCK;
     ahead_len = 0;
-    ahead_on = true;
+    ahead_on = !ram_playing;
     started_ms = last_jump_ms = tick_ms();
     bool ended = false, error = false, started = false;
     uint32_t t0 = tick_ms();
 
     if (dec_too_small)
     {
-        f_close(&file);
+        if (!ram_playing)
+        {
+            f_close(&file);
+        }
         playing = false;
         return;
     }
@@ -1639,7 +1704,7 @@ static void play_content(void)
             pub_chapter = c > 0 ? (uint32_t)c : 0;
         }
         /* not while the resume jump is pending. */
-        if (!jump_start && !prompt_mode)
+        if (!jump_start && !prompt_mode && !ram_playing)
         {
             resume.valid = true;
             resume.tag_only = false;
@@ -1669,6 +1734,14 @@ static void play_content(void)
         if (st.ending)
         {
             st.dead = true;
+            /* a stream is announced with more than it holds: its end of
+             * stream page ends it, before a block that never comes; the
+             * shuffled order goes on after the file's last chapter. */
+            if (!shuf.on && !jump_start)
+            {
+                ended = true;
+                break;
+            }
         }
         if (jump_start && read_pos == 2 * TAF_BLOCK)
         {
@@ -1696,7 +1769,10 @@ static void play_content(void)
         }
     }
     ahead_on = want_card = false;
-    f_close(&file);
+    if (!ram_playing)
+    {
+        f_close(&file);
+    }
     playing = false;
     debug_printf("pl: %s at %lu, %lu ms, %lu pk, max %lu ms, und %lu, rd %lu ms, ra %lu\n",
                  stop_request ? stop_why : error ? "error"
@@ -1973,7 +2049,7 @@ static void __attribute__((noinline)) log_content_open(const uint8_t uid[8])
 
 static void play_file(const uint8_t uid[8])
 {
-    size = (uint32_t)f_size(&file);
+    size = ram_playing ? cloud_dl.size : (uint32_t)f_size(&file);
     dl_audio_id = hdr.audio_id;
     debug_printf("pl: play %lu B, id %08lx, %u ch%s, after %lu ms\n", (unsigned long)size,
                  (unsigned long)hdr.audio_id, hdr.chapters, downloading ? ", downloading" : "",
@@ -2013,6 +2089,10 @@ static void play_file(const uint8_t uid[8])
     {
         jump_start = resume_j;
     }
+    if (ram_playing)
+    {
+        jump_start = 0; /* a RAM stream always plays from its start */
+    }
     /* content download until it completes, then ready */
     ledui_request(downloading && !dl_complete ? LED_CONTENT_DOWNLOAD : LED_READY_PLAYING);
     preparing = false;
@@ -2051,6 +2131,14 @@ static bool prep_poll(bool *removed)
         stop_all_req = false;
         stopped_all = *removed = true;
         figure_changed = figure_present; /* handled again after setup mode */
+        return true;
+    }
+    if (rc_stop)
+    {
+        /* command 67 while the content loads: as a removal, the download goes on */
+        rc_stop = false;
+        *removed = true;
+        log_event(EVT_PLAYBACK_STOPPED, NULL);
         return true;
     }
     if (figure_changed && !figures_held())
@@ -2101,6 +2189,12 @@ static bool wait_download(bool *removed, uint32_t need)
         {
             return true;
         }
+#if CFW_RAM_STREAM
+        if (d->ram && d->readable >= (1 + CLOUD_RAM_START) * TAF_BLOCK)
+        {
+            return true; /* a small ring would never hold need */
+        }
+#endif
         if (prep_poll(removed))
         {
             return false;
@@ -2193,6 +2287,29 @@ static uint32_t position_need(const uint8_t uid[8])
     }
     return 65536;
 }
+
+#if CFW_RAM_STREAM
+/* content the server must not see on the card, from the RAM download */
+static void play_ram(const uint8_t uid[8])
+{
+    if (cloud_ram_read(0, block, TAF_BLOCK) != (int)TAF_BLOCK || !taf_header_decode(block, &hdr))
+    {
+        debug_printf("pl: RAM header invalid\n");
+        cloud_content_cancel();
+        cloud_ram_release();
+        ledui_request(LED_READY_IDLE);
+        error_indication(-1);
+        return;
+    }
+    ram_playing = true;
+    downloading = !dl_complete;
+    play_file(uid);
+    ram_playing = false;
+    /* nothing of it stays: the download stops, its memory is cleared */
+    cloud_content_cancel();
+    cloud_ram_release();
+}
+#endif
 
 static void start_content(const uint8_t uid[8], const uint8_t *token)
 {
@@ -2326,6 +2443,13 @@ static void start_content(const uint8_t uid[8], const uint8_t *token)
         error_indication(failure_prompt(d->error, d->status));
         return;
     }
+#if CFW_RAM_STREAM
+    if (cloud_dl.ram && cloud_dl.serial == dl_serial)
+    {
+        play_ram(uid);
+        return;
+    }
+#endif
     s = taf_open(&file, path, &hdr, block, true);
     if (s != TAF_COMPLETE && s != TAF_INCOMPLETE)
     {
@@ -2501,7 +2625,7 @@ void player_switch_off(void)
 
 int player_remote_stop(void)
 {
-    if (!playing)
+    if (!playing && !preparing)
     {
         return PLAYER_RC_STATE;
     }
