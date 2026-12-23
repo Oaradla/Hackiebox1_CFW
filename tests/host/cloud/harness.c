@@ -1785,13 +1785,37 @@ int main(int argc, char **argv)
         CHECK(fresh_decode(b4, sizeof b4, &r) && r.n_marks == 1 && r.value[3] == 1, "8-byte list accepted");
     }
 
-    printf("T15 user sync while a download runs fails at once (B8)\n");
-    cloud_content(uidA, NULL, 0, 0);
-    xQueueReceive(queue, &j, 0);
-    sync_res = -99;
-    sync_pending = false;
-    cloud_sync_request(true);
-    CHECK(sync_res == CE_CANCELLED && !sync_pending, "result cancelled at once, nothing pending");
+    printf("T15 user sync while the download of a removed figure runs, such as an endless stream: ends it, then runs\n");
+    {
+        static char stream[24000];
+        int hl15 = sprintf(stream, "HTTP/1.1 200 OK\r\nContent-Length: 250000000\r\n\r\n");
+        void ask(int n)
+        {
+            if (cloud_dl.pos >= 12288 && !sync_pending)
+            {
+                cloud_sync_request(true);
+            }
+        }
+        reset();
+        session = 1;
+        state = 6;
+        cloud_content(uidB, NULL, 0, 0);
+        xQueueReceive(queue, &j, 0);
+        sync_res = -99;
+        sync_pending = sync_user = dl_cancel = false;
+        serve(stream, hl15 + 20480);
+        recv_hook = ask;
+        uint32_t t15 = sim_ms;
+        content_download(&j);
+        recv_hook = NULL;
+        CHECK(sim_ms - t15 <= 2000 && !cloud_dl.active && sync_pending && sync_user && sync_res == -99,
+              "download ended after %u ms, no error, sync pending", sim_ms - t15);
+        reset();
+        serve("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 0);
+        maybe_sync();
+        CHECK(n_sent >= 1 && strstr(sent[0], "/v1/freshness-check") && sync_res == CE_OK && !sync_pending, "sync made, result ok");
+        dl_cancel = false;
+    }
     printf("T16 claim not sent while a transfer runs (B15)\n");
     cloud_content_cancel();
     unsigned q0 = uxQueueMessagesWaiting(queue);

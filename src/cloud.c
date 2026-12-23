@@ -2333,11 +2333,9 @@ void cloud_sync_request(bool user)
 {
     if (user && cloud_dl.active)
     {
-        /* a session started while a download runs fails at
-         * once. */
-        debug_printf("cloud: sync FAILED, download\n");
-        player_sync_result(CE_CANCELLED, true);
-        return;
+        /* No figure plays: the rest of its download waits for the next
+         * placement. The one of a radio stream would never end. */
+        cloud_content_cancel();
     }
     CRITICAL_ENTER();
     sync_user |= user;
