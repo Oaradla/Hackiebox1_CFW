@@ -210,7 +210,8 @@ void log_fn(uint8_t level, uint16_t group, uint16_t function, uint8_t variant, c
         n_fn++;
     }
 }
-bool player_busy(void) { return false; }
+static bool playing;
+bool player_busy(void) { return playing; }
 uint32_t player_decode_ms;
 void player_write_begin(void) {}
 void player_write_end(void) {}
@@ -1170,13 +1171,13 @@ int main(int argc, char **argv)
     reset();
     hello = false;
     update_checked = page_checked = false;
-    update_after_hello();
+    update_when_idle();
     CHECK(n_sent == 0, "no hello: no request");
     hello = true;
     serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
     serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
-    update_after_hello();
-    update_after_hello();
+    update_when_idle();
+    update_when_idle();
     char want[64];
     sprintf(want, "GET /v1/ota/3?cv=%u ", CFW_BUILD_TIME);
     CHECK(n_sent == 2 && !strncmp(sent[0], want, strlen(want)) && strstr(sent[1], "GET /v1/ota/7?cv=") == sent[1],
@@ -1538,14 +1539,154 @@ int main(int argc, char **argv)
         dl_cancel = false;
         CHECK(marks >= (int)((sim_ms - t0) / 1000), "%d marks in %u ms", marks, sim_ms - t0);
     }
-    printf("T5c online round: update round marked\n");
-    reset();
-    update_checked = false;
-    update_round = 0;
-    serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1791776107", 0);
-    serve("HTTP/1.1 503 x\r\n\r\n", 0);
-    online_round(1);
-    CHECK(update_checked && update_round == 0 && n_sent == 2, "update round begun and ended");
+    printf("T5c online round: the time only, figures free afterwards; the update check once the box was idle\n");
+    {
+        job_t left;
+        while (xQueueReceive(queue, &left, 0) == pdTRUE)
+        {
+        }
+        reset();
+        session = 1;
+        state = 4;
+        update_checked = false;
+        update_round = 0;
+        serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1791776107", 0);
+        online_round(1);
+        CHECK(n_sent == 1 && strstr(sent[0], "/v1/time") && !update_checked, "one request, check left for later");
+        state = 6;
+        playing = true;
+        update_when_idle();
+        playing = false;
+        sim_ms += UPDATE_IDLE_MS - 1;
+        update_when_idle();
+        CHECK(n_sent == 1, "nothing during a playback and within 15 s after it");
+        sim_ms += 1;
+        trial_pending = true;
+        update_when_idle();
+        trial_pending = false;
+        CHECK(n_sent == 1, "nothing while a trial start is unconfirmed");
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        update_when_idle();
+        update_when_idle();
+        CHECK(n_sent == 6 && update_checked && !update_round, "five items, once per start");
+    }
+    printf("T5d a figure during the update check: its request goes first, the check is made again\n");
+    for (int claims = 0; claims < 2; claims++)
+    {
+        static const uint8_t fig[8] = {0xE0, 4, 3, 0x50, 0xA1, 0xB2, 0xC3, 0xD4};
+        static int as_claim;
+        static bool held;
+        void place(int n)
+        {
+            if (n_sent == 2)
+            {
+                held |= cloud_holds_figures();
+                if (!uxQueueMessagesWaiting(queue))
+                {
+                    as_claim ? cloud_claim(fig, NULL) : cloud_content(fig, NULL, 0, 0);
+                }
+            }
+        }
+        as_claim = claims;
+        held = false;
+        reset();
+        update_checked = false;
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        recv_hook = place;
+        sim_ms += UPDATE_IDLE_MS;
+        update_when_idle();
+        recv_hook = NULL;
+        job_t got;
+        CHECK(n_sent == 2 && !update_checked && !held, "ended at item 5, figures not held (%d requests)", n_sent);
+        CHECK(xQueueReceive(queue, &got, 0) == pdTRUE && got.kind == (claims ? JOB_CLAIM : JOB_CONTENT), "%s waiting",
+              claims ? "claim" : "content request");
+        cloud_dl.active = false;
+        dl_cancel = false;
+        cloud_claim(fig, NULL);
+        reset();
+        update_when_idle();
+        CHECK(n_sent == 0 && !update_checked, "a request already waiting: no check");
+        xQueueReceive(queue, &got, 0);
+        reset();
+        for (int i = 0; i < 5; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        update_when_idle();
+        CHECK(n_sent == 5 && update_checked, "made again completely");
+    }
+    printf("T5e an image: figures held while it is installed\n");
+    {
+        static char img[8000];
+        int hl = sprintf(img, "HTTP/1.1 200 OK\r\nContent-Length: 6000\r\n\r\n");
+        static int held, free_;
+        void look(int n)
+        {
+            if (up_begun)
+            {
+                cloud_holds_figures() ? held++ : free_++;
+            }
+        }
+        reset();
+        update_checked = update_cancel = false;
+        up_begun = up_aborted = up_finished = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        serve(img, hl + 6000);
+        recv_hook = look;
+        update_check(1);
+        recv_hook = NULL;
+        CHECK(held && !free_ && up_finished == 1 && !up_aborted && update_checked, "held and installed");
+        CHECK(!cloud_holds_figures(), "figures free again");
+        printf("T5f an image whose figure was requested at the last moment: nothing left behind, check made again\n");
+        void late(int n)
+        {
+            if (up_begun)
+            {
+                update_cancel = true;
+            }
+        }
+        reset();
+        update_checked = update_cancel = false;
+        up_begun = up_aborted = up_finished = 0;
+        for (int i = 0; i < 4; i++)
+        {
+            serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        }
+        serve(img, hl + 6000);
+        recv_hook = late;
+        update_check(1);
+        recv_hook = NULL;
+        CHECK(up_begun && up_aborted && !up_finished && !update_checked && !cloud_holds_figures(), "abandoned, left for later");
+        update_cancel = false;
+    }
+    printf("T5g a freshness check request ends the update check\n");
+    {
+        void sync(int n)
+        {
+            if (n_sent == 1)
+            {
+                cloud_sync_request(false);
+            }
+        }
+        reset();
+        update_checked = false;
+        serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        serve("HTTP/1.1 304 Not Modified\r\n\r\n", 0);
+        recv_hook = sync;
+        update_when_idle();
+        recv_hook = NULL;
+        CHECK(n_sent == 1 && !update_checked && sync_pending, "after the first item (%d requests)", n_sent);
+        sync_pending = update_cancel = false;
+    }
 
     printf("T6 freshness check: limit 1, LED dimmed, slap off, one mark\n");
     reset();
@@ -1977,7 +2118,12 @@ int main(int argc, char **argv)
         state = 4;
         CHECK(cloud_remote_update_check() == 1, "state 4 (time not applied): 1");
         state = 6;
-        CHECK(cloud_remote_update_check() == 0 && xQueueReceive(queue, &jj, 0) && jj.kind == JOB_UPDATE && jj.session == 1, "idle: scheduled");
+        update_checked = true;
+        CHECK(cloud_remote_update_check() == 0 && !update_checked, "idle: scheduled");
+        reset();
+        serve("HTTP/1.1 503 x\r\n\r\n", 0);
+        update_when_idle();
+        CHECK(n_sent == 1 && update_checked, "made at once, without the idle time");
         job_running = true;
         CHECK(cloud_remote_update_check() == 1, "request in progress: 1");
         job_running = false;

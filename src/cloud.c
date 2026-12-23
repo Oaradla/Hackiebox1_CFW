@@ -1228,6 +1228,9 @@ static uint32_t current_version(unsigned id)
 }
 
 static bool update_checked;
+/* The update check runs while figures are free to play: a request for a
+ * figure ends it at its next step, and it is made again later. */
+static volatile bool update_cancel;
 
 /* Item 3: the body streamed into
  * the update module; true when the image is installed. */
@@ -1332,23 +1335,30 @@ static void update_check(uint32_t s)
         }
         conn_t c;
         uint32_t deadline = ids[i] == 6 ? 240000 : 60000;
-        cloud_error_t e = exchange(&c, s, deadline, NULL, "GET", path, extra, NULL, 0);
+        cloud_error_t e = exchange(&c, s, deadline, &update_cancel, "GET", path, extra, NULL, 0);
         if (!e && c.status == 200 && ids[i] == 3)
         {
+            /* the restart after it would end a playback: figures wait */
+            round_running = true;
             bool ok = install_image(&c);
+            round_running = false;
             close_conn(&c);
             debug_printf("cloud: image %s\n", ok ? "installed, restart follows" : "abandoned");
             if (!ok)
             {
                 ledui_request(LED_READY_IDLE); /* end the download pattern */
             }
-            return; /* installed: no further item; else none in this start */
+            break; /* installed: no further item; else none in this start */
         }
         close_conn(&c);
         if (e)
         {
-            return; /* no further item in this start */
+            break; /* no further item for now */
         }
+    }
+    if (update_cancel)
+    {
+        update_checked = false; /* made again when the box is idle */
     }
 }
 
@@ -1379,8 +1389,7 @@ typedef enum
 {
     JOB_ONLINE,
     JOB_CONTENT,
-    JOB_CLAIM,
-    JOB_UPDATE
+    JOB_CLAIM
 } job_kind_t;
 
 typedef struct
@@ -1792,6 +1801,7 @@ void cloud_content(const uint8_t uid[8], const uint8_t *token, uint32_t offset, 
      * or sees the flag (the running one stops at its next check). */
     j.serial = ++d->serial;
     dl_cancel = true;
+    update_cancel = true;
     d->active = true;
     d->done = d->failed = d->data = false;
     d->error = CE_OK;
@@ -1851,6 +1861,7 @@ void cloud_claim(const uint8_t uid[8], const uint8_t *token)
         j.has_token = true;
         memcpy(j.token, token, 32);
     }
+    update_cancel = true; /* a figure plays */
     if (!queue || uxQueueMessagesWaiting(queue) || cloud_dl.active || job_running || round_running ||
         sync_running)
     {
@@ -2342,6 +2353,7 @@ void cloud_sync_request(bool user)
     CRITICAL_ENTER();
     sync_user |= user;
     sync_pending = true;
+    update_cancel = true;
     CRITICAL_EXIT();
 }
 
@@ -2670,52 +2682,74 @@ static void online_round(uint32_t s)
     if (ok)
     {
         net_cloud_state(s, 6);
-        if (!update_checked)
-        {
-            monitor_update_round(true); /* limit 40 s */
-            update_check(s);
-            monitor_update_round(false);
-        }
     }
 #endif
     log_round_done(s);
 }
 
-#ifdef CFW_ESP32
-/* the update check and the setup page once in a start, only
- * after the hello of an extension server, when the box is idle. */
-static void update_after_hello(void)
+/* The update check once in a start, when the box is idle.
+ * CC3200: after UPDATE_IDLE_MS without a figure. Each item takes a TLS
+ * connection of about 4.4 s, so in the online round the check held a placed
+ * figure for more than 20 s; the pause also lets the log connection and the
+ * freshness check go first.
+ * ESP32: with the setup page, only after the hello of an extension server. */
+#define UPDATE_IDLE_MS 15000
+static uint32_t update_busy_at;
+
+static bool update_possible(void)
 {
-    uint32_t s = net_session();
-    if (update_checked || !ext_hello_received() || !cfg.valid || !s || net_state() < 6 || player_busy() ||
-        cloud_dl.active || uxQueueMessagesWaiting(queue))
+    /* state 6: the time of this session applied */
+    return cfg.valid && net_session() && net_state() >= 6 && !player_busy() && !cloud_dl.active &&
+           !uxQueueMessagesWaiting(queue);
+}
+
+static void update_when_idle(void)
+{
+#ifdef CFW_ESP32
+    if (!ext_hello_received())
     {
         return;
     }
-    job_running = true;
+#else
+    if (player_busy())
+    {
+        update_busy_at = tick_ms();
+    }
+    if (tick_ms() - update_busy_at < UPDATE_IDLE_MS)
+    {
+        return;
+    }
+#endif
+    /* cleared first: a request made from here on sets it again */
+    update_cancel = false;
+    if (update_checked || !update_possible())
+    {
+        return;
+    }
+    uint32_t s = net_session();
     monitor_update_round(true); /* limit 40 s */
     update_check(s);
     monitor_update_round(false);
-    page_check(s);
-    job_running = false;
-}
+#ifdef CFW_ESP32
+    if (update_checked)
+    {
+        page_check(s);
+    }
 #endif
+}
 
 /* F12 command 73: the update check once more in this start,
  * when the box is idle and no API request is in progress; 0 when
  * scheduled, 1 otherwise. Does not block (log activity). */
 int cloud_remote_update_check(void)
 {
-    uint32_t s = net_session();
-    /* state 6: the time of this session applied, as before the check at
-     * start */
-    if (!queue || !cfg.valid || !s || net_state() < 6 || player_busy() || job_running || sync_running ||
-        cloud_dl.active || uxQueueMessagesWaiting(queue) || bootstate_trial_pending())
+    if (!queue || job_running || sync_running || bootstate_trial_pending() || !update_possible())
     {
         return 1;
     }
-    job_t j = {.kind = JOB_UPDATE, .session = s};
-    return xQueueSend(queue, &j, 0) == pdTRUE ? 0 : 1;
+    update_busy_at = tick_ms() - UPDATE_IDLE_MS; /* at once */
+    update_checked = false;
+    return 0;
 }
 
 /* --- certificate input --- */
@@ -2968,9 +3002,7 @@ static void task(void *arg)
             ext_hello_flush();
             log_post();
             maybe_sync();
-#ifdef CFW_ESP32
-            update_after_hello();
-#endif
+            update_when_idle();
             continue;
         }
         job_running = true;
@@ -2992,12 +3024,6 @@ static void task(void *arg)
         else if (j.kind == JOB_CLAIM)
         {
             claim(&j);
-        }
-        else if (j.kind == JOB_UPDATE && j.session == net_session() && cfg.valid)
-        {
-            monitor_update_round(true);
-            update_check(j.session);
-            monitor_update_round(false);
         }
         job_running = false;
     }
