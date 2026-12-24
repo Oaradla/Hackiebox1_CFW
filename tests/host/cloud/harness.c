@@ -1156,8 +1156,10 @@ int main(int argc, char **argv)
     reset();
     unsigned waiting = uxQueueMessagesWaiting(queue);
     uint8_t uid[8] = {0xE0, 0x04, 0x03, 0x50, 0xA1, 0xB2, 0xC3, 0xD4}, token[32] = {0};
+    update_cancel = false;
     cloud_claim(uid, token);
     CHECK(uxQueueMessagesWaiting(queue) == waiting, "nothing queued");
+    CHECK(update_cancel, "but it ends an update check");
 
     printf("E5 no log post\n");
     reset();
@@ -1550,6 +1552,7 @@ int main(int argc, char **argv)
         state = 4;
         update_checked = false;
         update_round = 0;
+        sync_pending = false; /* the freshness check of the start is made */
         serve("HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n1791776107", 0);
         online_round(1);
         CHECK(n_sent == 1 && strstr(sent[0], "/v1/time") && !update_checked, "one request, check left for later");
@@ -1685,6 +1688,9 @@ int main(int argc, char **argv)
         update_when_idle();
         recv_hook = NULL;
         CHECK(n_sent == 1 && !update_checked && sync_pending, "after the first item (%d requests)", n_sent);
+        reset();
+        update_when_idle();
+        CHECK(n_sent == 0 && !update_checked, "a freshness check already waiting goes first");
         sync_pending = update_cancel = false;
     }
 

@@ -1848,6 +1848,7 @@ static volatile bool job_running;
 
 void cloud_claim(const uint8_t uid[8], const uint8_t *token)
 {
+    update_cancel = true; /* a figure plays, also from the card alone */
 #ifdef CFW_ESP32
     /* the original ESP firmware sends no claim. */
     (void)uid;
@@ -1861,7 +1862,6 @@ void cloud_claim(const uint8_t uid[8], const uint8_t *token)
         j.has_token = true;
         memcpy(j.token, token, 32);
     }
-    update_cancel = true; /* a figure plays */
     if (!queue || uxQueueMessagesWaiting(queue) || cloud_dl.active || job_running || round_running ||
         sync_running)
     {
@@ -2720,9 +2720,10 @@ static void update_when_idle(void)
         return;
     }
 #endif
-    /* cleared first: a request made from here on sets it again */
+    /* cleared first: a request made from here on sets it again, one made
+     * just before is seen as waiting */
     update_cancel = false;
-    if (update_checked || !update_possible())
+    if (update_checked || sync_pending || !update_possible())
     {
         return;
     }
