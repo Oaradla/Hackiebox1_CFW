@@ -31,8 +31,9 @@ bool monitor_in_update_round(void);
 void monitor_box_activity(bool busy);   /* player: content, prompt */
 void monitor_sync_activity(bool busy);  /* cloud: synchronising */
 void monitor_power_activity(bool busy); /* power.c: preparing off, restarting */
-/* An SD card transfer starts (sd.c). */
-void monitor_sd_transfer(void);
+/* The busy box makes progress: an SD card transfer starts (sd.c), or a block
+ * of a RAM stream, which never touches the card, is played (player.c). */
+void monitor_progress(void);
 
 /* The monitoring round of activity 1, at least once per second: stalls,
  * stall panic, busy state, stack reserves, then the watchdog feed. Does

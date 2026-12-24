@@ -1316,6 +1316,9 @@ static int read_ram(uint32_t n)
         int r = cloud_dl.readable >= need || !downloading ? cloud_ram_read(read_pos, block, n) : 0;
         if (r)
         {
+            /* no card transfer shows here that the playback goes on: without
+             * this a stream of 15 min ends in the busy panic (monitor.c) */
+            monitor_progress();
             return r;
         }
         if (!downloading)

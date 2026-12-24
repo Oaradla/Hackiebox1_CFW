@@ -121,6 +121,8 @@ bool log_pending(void) { return !log_open && getenv("LOG_PENDING") != NULL; }
 bool log_sent(void) { return log_open; }
 void tick_wait(uint32_t n) { sim_ms += n; }
 void monitor_mark(activity_t a) { (void)a; }
+static unsigned progress;
+void monitor_progress(void) { progress++; }
 void monitor_box_activity(bool b) { printf("[%6u] STUB box activity %s\n", sim_ms, b ? "busy" : "idle"); }
 void journal_write_content(const uint8_t u[8])
 {
@@ -772,6 +774,7 @@ int main(int argc, char **argv)
     {
         task_fn(NULL);
     }
+    printf("=== progress marks: %u\n", progress);
     printf("=== done: %llu frames output (%llu ms)\n", (unsigned long long)frames_out, (unsigned long long)frames_out / 16);
     return 0;
 }

@@ -339,7 +339,7 @@ typedef enum
  * data phase and CMD12 must end within 5000 ms of the command response. */
 static xfer_t transfer(bool write, uint32_t sector, uint8_t *buf, uint32_t count)
 {
-    monitor_sd_transfer();
+    monitor_progress();
     MAP_SDHostBlockCountSet(BASE, (unsigned short)count);
     if (!command(write ? CMD25 : CMD18, address(sector), NULL))
     {
@@ -501,7 +501,7 @@ void sd_erase(uint32_t first, uint32_t last)
     {
         return;
     }
-    monitor_sd_transfer();
+    monitor_progress();
     if (!command(CMD32, address(first), NULL) || !command(CMD33, address(last), NULL) ||
         !command(CMD38, 0, NULL))
     {
