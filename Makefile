@@ -11,8 +11,11 @@ CROSS       := $(ARM_GCC_DIR)/arm-none-eabi-
 CFW_VERSION ?= 0.1.0
 # 1: hibernate restart and off state by hibernation; 0: MCU reset.
 CFW_HIBERNATE ?= 1
-# Serial output: 1 normal operation, 2 adds the verbose diagnostics.
-CFW_DEBUG ?= 1
+# Serial output: 0 none, 1 normal operation, 2 adds the verbose diagnostics.
+CFW_DEBUG ?= 0
+# 1: content the server must not store plays from RAM (src/cloud.h). The
+# SRAM holds either its ring or the texts of the serial output.
+CFW_RAM_STREAM ?= $(if $(filter 0,$(CFW_DEBUG)),1,0)
 # Volume step after a cold start on both paths (8); the
 # hardware-test package builds with a lower one.
 CFW_START_STEP ?= 8
@@ -69,7 +72,7 @@ CFLAGS := -mcpu=cortex-m4 -mthumb -Os -g -std=gnu11 -Wall -Wextra \
   -Dgcc -DTARGET_IS_CC3200 \
   -DCFW_VERSION='"$(CFW_VERSION)"' -DCFW_BUILD_TIME=$(BUILD_TIME)u \
   -DCFW_REVISION='"$(REVISION)"' -DCFW_BUILD_DATE='"$(BUILD_DATE)"' \
-  -DCFW_HIBERNATE=$(CFW_HIBERNATE) -DCFW_DEBUG=$(CFW_DEBUG) -DCFW_LOG_UART=$(CFW_LOG_UART) -DCFW_START_STEP=$(CFW_START_STEP) \
+  -DCFW_HIBERNATE=$(CFW_HIBERNATE) -DCFW_DEBUG=$(CFW_DEBUG) -DCFW_RAM_STREAM=$(CFW_RAM_STREAM) -DCFW_LOG_UART=$(CFW_LOG_UART) -DCFW_START_STEP=$(CFW_START_STEP) \
   -Isrc/cc3200 -Isrc -I$(SL)/include -I$(SL) -I$(SL)/source -I$(FATFS) -I$(OPUS)/include -I$(RTOS)/include -I$(RTOS)/portable/ARM_CM3 -I$(CC3200_SDK) -I$(CC3200_SDK)/inc -I$(CC3200_SDK)/driverlib
 SDK_CFLAGS := $(filter-out -Wall -Wextra,$(CFLAGS)) -w
 # Link-time optimisation of the own sources (src/, not the patched FatFs):
@@ -83,9 +86,10 @@ LDFLAGS := -mcpu=cortex-m4 -mthumb -Os -g $(LTO) -fstack-usage -save-temps -nost
 
 all: $(TARGET)-slot.bin
 
-# The build number and version are compiler flags: a stamp that changes
-# with them rebuilds the own sources, so no object keeps an older build.
-ID := $(BUILD_TIME) $(REVISION) $(CFW_VERSION)
+# The build number, the version and the two switches of the serial output
+# and the RAM streams are compiler flags: a stamp that changes with them
+# rebuilds the own sources, so no object keeps an older build.
+ID := $(BUILD_TIME) $(REVISION) $(CFW_VERSION) $(CFW_DEBUG) $(CFW_RAM_STREAM)
 $(shell mkdir -p $(BUILD) && echo '$(ID)' | cmp -s - $(BUILD)/build-id || echo '$(ID)' > $(BUILD)/build-id)
 $(SRC:%.c=$(BUILD)/%.o): $(BUILD)/build-id
 

@@ -4,12 +4,27 @@ The custom firmware for the Toniebox with the ESP32-S3 (board
 `TONIEBOX-ESP32` rev 1.6.C). It is the same firmware as the
 CC3200 one: every module in `../src/` is compiled here unchanged, this
 directory adds only the platform part (drivers, Wi-Fi, TLS, flash, slots).
+One function of the shared code has more memory here than on the CC3200:
+content played from RAM (`CFW_RAM_STREAM`), with a longer buffer.
 
 Licence: GPL-3.0-or-later (`COPYING`), like the whole repository; ESP-IDF
 is Apache-2.0, which GPL-3.0 allows to combine with.
 
-**Status:** builds, host tests of the shared code and of the assets partition code
-pass. Nothing has run on a box yet.
+**Status:** in use on a box with teddyCloud. Tried there:
+
+- the installation through teddyCloud
+- figures and streams, with sound
+- the remote control: play a URL, stop, seek, live state with the position
+- content played from RAM (see [below](#content-played-from-ram)), for whole
+  tracks and from one track to the next
+- a lost connection: the box notices it after about a minute and connects
+  again
+
+The host tests of the shared code and of the assets partition code cover
+more, but do not replace a test on a box. Not tried on a box yet: the way
+back after a failed trial start, and the return to the original firmware
+through teddyCloud. Keep a flash dump of the box before you install the
+firmware; reports from other boxes are welcome.
 
 ## Build
 
@@ -107,6 +122,20 @@ and set the boot selection with `otatool.py` from ESP-IDF
 full flash dump of the box before the first test; it is the
 way back when nothing else works.
 
+## Content played from RAM
+
+Content the server answers with `Cache-Control: no-store` never reaches the
+SD card. The box loads it into a ring on the heap, 32 blocks of 4 KB or, when
+the heap has no room for that, 16 or 8, and plays it from there. The download
+waits while the ring is full and continues within it after a broken
+connection. Such content has no chapter jumps and no resume position, and the
+memory is cleared when the playback ends. The box reports the function as
+capability bit 15; teddyCloud with CFW support sends `no-store` only to a box
+that does ([`../docs/protocol.md`](../docs/protocol.md)).
+
+The ring is in the internal RAM. PSRAM cannot be used on this board: the SD
+card is on GPIO33 to 37 and the reset of the DAC on GPIO26.
+
 ## What lives where
 
 | Place | Content |
@@ -136,7 +165,7 @@ firmware makes no TLS connection.
 | `main/nfc_port.c` | SPI of the TRF7962A for the shared `nfc.c` |
 | `main/assets.c` | the assets partition as FatFs drive `1:` (shared `src/fatfs`), the check of the wear levelling state, the copies in `/CFW/` |
 | `main/flashfs.c`, `nvsfile.c` | the flash files of the shared code |
-| `main/sock.c` | sockets and TLS (mbed TLS, no SNI) |
+| `main/sock.c` | sockets and TLS (mbed TLS, no SNI), TCP keepalive: a lost connection ends after about 60 s |
 | `main/net.c` | Wi-Fi on esp_wifi |
 | `main/slots.c` | slots, trial start, rollback, item 3, return to the original firmware |
 | `main/srvblock.c`, `page_default.c` | server block, built-in setup page |

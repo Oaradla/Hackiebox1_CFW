@@ -154,7 +154,7 @@ static bool sd_access(bool write, uint32_t sector, uint8_t *buf, uint32_t count)
     }
     for (int attempt = 0;; attempt++)
     {
-        monitor_sd_transfer();
+        monitor_progress();
         esp_err_t e = write ? sdmmc_write_sectors(&card, buf, sector, count)
                             : sdmmc_read_sectors(&card, buf, sector, count);
         if (e == ESP_OK)
@@ -199,7 +199,7 @@ void sd_erase(uint32_t first, uint32_t last)
     {
         return;
     }
-    monitor_sd_transfer();
+    monitor_progress();
     esp_err_t e = sdmmc_erase_sectors(&card, first, last - first + 1, SDMMC_ERASE_ARG);
     if (e != ESP_OK)
     {

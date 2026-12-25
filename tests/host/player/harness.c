@@ -90,7 +90,14 @@ BaseType_t xQueueReceive(QueueHandle_t q, void *it, TickType_t t)
     memcpy(it, q->buf[q->tail++ % 64], q->size);
     return pdTRUE;
 }
-void vTaskDelay(TickType_t t) { sim_ms += t; }
+void vTaskDelay(TickType_t t)
+{
+    sim_ms += t;
+    if (getenv("CLOUD") && !strncmp(getenv("CLOUD"), "ram:", 4))
+    {
+        dl_tick(); /* a player that waits for a RAM stream gets it meanwhile */
+    }
+}
 TaskHandle_t xTaskCreateStatic(void (*f)(void *), const char *n, uint32_t d, void *p, UBaseType_t pr, StackType_t *s, StaticTask_t *tc)
 {
     (void)n;
@@ -114,6 +121,8 @@ bool log_pending(void) { return !log_open && getenv("LOG_PENDING") != NULL; }
 bool log_sent(void) { return log_open; }
 void tick_wait(uint32_t n) { sim_ms += n; }
 void monitor_mark(activity_t a) { (void)a; }
+static unsigned progress;
+void monitor_progress(void) { progress++; }
 void monitor_box_activity(bool b) { printf("[%6u] STUB box activity %s\n", sim_ms, b ? "busy" : "idle"); }
 void journal_write_content(const uint8_t u[8])
 {
@@ -180,6 +189,37 @@ cloud_download_t cloud_dl;
  * in that span of simulated ms. */
 static uint32_t dl_size;
 static uint8_t lent[4096]; /* the cloud activity's memory lent for the reading ahead */
+/* "ram:<full file>" = as dl:, but held in memory only (no-store): never on the card */
+static uint8_t *ram_data;
+int cloud_ram_read(uint32_t pos, uint8_t *buf, unsigned n)
+{
+    if (!ram_data)
+    {
+        return -1;
+    }
+    if (pos + n > cloud_dl.readable)
+    {
+        return 0;
+    }
+    static uint32_t last_ms;
+    if (pos > 4096 && sim_ms - last_ms > 700)
+    {
+        printf("[%6u] STUB RAM dry for %u ms, goes on with %u bytes%s\n", sim_ms, sim_ms - last_ms,
+               cloud_dl.readable - pos, cloud_dl.done ? ", the last" : "");
+    }
+    last_ms = sim_ms;
+    memcpy(buf, ram_data + pos, n);
+    return (int)n;
+}
+void cloud_ram_release(void)
+{
+    if (ram_data)
+    {
+        printf("[%6u] STUB RAM released\n", sim_ms);
+        free(ram_data);
+        ram_data = NULL;
+    }
+}
 static void dl_tick(void)
 {
     if (!dl_size || cloud_dl.done || cloud_dl.failed)
@@ -220,6 +260,26 @@ void cloud_content(const uint8_t uid[8], const uint8_t *t, uint32_t o, uint32_t 
         cloud_dl.failed = true;
         cloud_dl.error = CE_RANGE;
         cloud_dl.status = 416;
+        return;
+    }
+    if (m && !strncmp(m, "ram:", 4))
+    {
+        FILE *src = fopen(m + 4, "rb");
+        struct stat st;
+        stat(m + 4, &st);
+        dl_size = (uint32_t)st.st_size;
+        free(ram_data);
+        ram_data = malloc(dl_size);
+        if (!src || fread(ram_data, 1, dl_size, src) != dl_size)
+        {
+            abort();
+        }
+        fclose(src);
+        printf("[%6u] STUB cloud_content offset %u if-range %u -> into RAM %u bytes\n", sim_ms, o, r, dl_size);
+        cloud_dl.active = cloud_dl.data = cloud_dl.ram = true;
+        cloud_dl.readable = cloud_dl.pos = o > 65536 ? o : 65536;
+        cloud_dl.size = dl_size;
+        player_ahead_begin(lent);
         return;
     }
     if (m && !strncmp(m, "dl:", 3))
@@ -714,6 +774,7 @@ int main(int argc, char **argv)
     {
         task_fn(NULL);
     }
+    printf("=== progress marks: %u\n", progress);
     printf("=== done: %llu frames output (%llu ms)\n", (unsigned long long)frames_out, (unsigned long long)frames_out / 16);
     return 0;
 }

@@ -42,7 +42,7 @@ if(NOT DEFINED CFW_START_STEP)
 endif()
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     CFW_VERSION="${CFW_VERSION}" CFW_DEBUG=${CFW_DEBUG} CFW_START_STEP=${CFW_START_STEP}
-    CFW_HIBERNATE=0 CFW_LOG_UART=0 CFW_ESP32=1)
+    CFW_HIBERNATE=0 CFW_LOG_UART=0 CFW_ESP32=1 CFW_RAM_STREAM=1)
 
 # Own code warning-free; vendored code as it is.
 set_source_files_properties(${OPUS_SRC} PROPERTIES COMPILE_OPTIONS

@@ -123,7 +123,8 @@ static void op_task(void *arg)
     debug_printf("accelerometer: %s (%lu ms)\n", accel_name(acc), (unsigned long)(tick_ms() - t0));
     if (acc != ACCEL_NONE)
     {
-        debug_printf("accelerometer configured: %s\n", accel_configure(acc) ? "ok" : "FAILED");
+        bool ok = accel_configure(acc);
+        debug_printf("accelerometer configured: %s\n", ok ? "ok" : "FAILED");
     }
     sound_start();
     /* the journal before the mount. It is in the network

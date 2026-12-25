@@ -15,6 +15,7 @@
 #include "semphr.h"
 #include "task.h"
 #include "debug.h"
+#undef debug_printf /* compiled out at level 0 (debug.h) */
 
 static StaticSemaphore_t lock_mem;
 static SemaphoreHandle_t lock;

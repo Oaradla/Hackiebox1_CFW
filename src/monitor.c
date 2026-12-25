@@ -25,7 +25,7 @@ static volatile uint32_t mark[ACT_COUNT];
 static volatile uint32_t active; /* activities that have marked */
 static volatile bool update_round;
 static volatile uint8_t busy; /* bit per source */
-static volatile uint32_t busy_at, sd_at;
+static volatile uint32_t busy_at, progress_at;
 static uint32_t prev_stalled, stall_first, stall_since;
 static bool stall_noted;
 static uint16_t op_pos;
@@ -71,9 +71,9 @@ void monitor_power_activity(bool b)
     busy_set(4, b);
 }
 
-void monitor_sd_transfer(void)
+void monitor_progress(void)
 {
-    sd_at = tick_ms();
+    progress_at = tick_ms();
 }
 
 uint16_t monitor_op_position(void)
@@ -157,14 +157,14 @@ static void stalls(uint32_t now)
     }
 }
 
-/* the later of the box activity change and the last transfer. */
+/* the later of the box activity change and the last progress. */
 static void busy_check(uint32_t now)
 {
     if (!busy)
     {
         return;
     }
-    uint32_t a = now - busy_at, b = now - sd_at;
+    uint32_t a = now - busy_at, b = now - progress_at;
     if ((a < b ? a : b) >= BUSY_PANIC_MS)
     {
         debug_printf("mon: busy %x\n", busy); /* 1 player, 2 sync, 4 power */

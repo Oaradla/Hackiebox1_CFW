@@ -101,13 +101,14 @@ the build block and the SHA-256 digest text at its end, usable as
 `/revvox/boot/ng-cfwN.bin` of the SD bootloader. The build number is the
 commit time; the version is `CFW_<CFW_VERSION>`.
 
-Build switches (`make VAR=value`; the Makefile does not track flag changes,
-so `make clean` after changing one):
+Build switches (`make VAR=value`; the Makefile tracks only `CFW_DEBUG` and
+`CFW_RAM_STREAM`, so `make clean` after changing another one):
 
 | Switch | Default | Meaning |
 | --- | --- | --- |
-| `CFW_DEBUG` | 1 | 2 adds the verbose bring-up diagnostics (`debug_verbose`) on UART0 |
-| `CFW_VERBOSE` | (none) | modules with `debug_verbose` output at level 1, e.g. `CFW_VERBOSE="net cloud"` (all at once do not fit the SRAM) |
+| `CFW_DEBUG` | 0 | messages on UART0: 0 none, 1 those of normal operation, 2 adds the verbose bring-up diagnostics (`debug_verbose`) |
+| `CFW_RAM_STREAM` | 1 with `CFW_DEBUG=0`, else 0 | 1 plays content the server must not store from RAM (capability bit 15); the SRAM holds either this or the texts of the messages |
+| `CFW_VERBOSE` | (none) | modules with all their output at level 0 and 1, e.g. `CFW_VERBOSE="net cloud"` (all at once do not fit the SRAM) |
 | `CFW_LOG_UART` | 0 | 1 copies the binary log frames to UART0 |
 | `CFW_HIBERNATE` | 1 | 1 uses hibernation for the off state and the hibernate restart; 0 an MCU reset and a wait with the processor running (drains the battery) |
 | `CFW_OPUS_SMALL` | 1 | `cwrs.c` without its pulse-count tables, about 5 KB less SRAM |
@@ -120,10 +121,17 @@ files and the call graph (needs a linked build).
 The image runs from SRAM: at most 212992 bytes of image, and all code, data
 and stacks share the 240 KB from 0x20004000; the 16 KB below it hold the
 no-init buffers (section `.lowram`) once the handover record is read. Current
-build: about 160 KB code, 98 KB data and stacks (Opus decoder state 17.9 KB,
-player stack 20 KB for the Opus worst case of packet-loss concealment, log
-buffer 6.9 KB), about 1.6 KB left above the 1.75 KB main stack. Every further
-feature has to pay for itself in SRAM.
+build: about 146 KB code, 106 KB data and stacks (Opus decoder state 17.9 KB,
+player stack 20 KB for the Opus worst case of packet-loss concealment, ring of
+the RAM streams 12 KB, log buffer 6.9 KB) and the 1.75 KB main stack; about
+2 KB are left (`__bss_end` 0x2003F0B0, at most 0x2003F900). The texts of the
+messages on UART0 take 14 KB, which is why the default build has none; a
+build with `CFW_DEBUG=1` has them instead of the RAM streams, and nothing
+left. The ring holds 3 blocks, and a fourth waits in the download's work
+buffer: 1.4 s at 96 kbit/s, against up to 11 s on the ESP32. A longer gap in
+the reception is heard as a pause. `arm-none-eabi-nm build/cfw.elf | grep __bss_end` shows
+the current end, and the link stops with "SRAM overflow" when it no longer
+fits.
 
 ### Release package
 

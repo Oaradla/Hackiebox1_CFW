@@ -10,6 +10,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef CFW_RAM_STREAM
+#define CFW_RAM_STREAM 0
+#endif
+
 /* Cloud errors. */
 typedef enum
 {
@@ -23,7 +27,8 @@ typedef enum
     CE_PROTOCOL,
     CE_TIMEOUT,
     CE_TRANSFER,
-    CE_CANCELLED, /* Wi-Fi change, cancelled */
+    CE_CANCELLED,  /* Wi-Fi change, cancelled */
+    CE_STREAM_END, /* the connection ended after the end of stream page */
 } cloud_error_t;
 
 /* Reads /cfw/config.txt; call once after the card is mounted,
@@ -53,9 +58,35 @@ typedef struct
     volatile uint32_t readable; /* file offset up to which the card holds the data */
     volatile uint32_t pos;      /* bytes written so far, from the start of the file */
     volatile uint32_t size;     /* Z */
+#if CFW_RAM_STREAM
+    volatile bool ram;          /* held in RAM only, never on the card (answer with no-store) */
+#endif
     uint8_t uid[8];
 } cloud_download_t;
 extern cloud_download_t cloud_dl;
+
+/* RAM streams: content the server answers with Cache-Control: no-store
+ * must not reach the card. Only where the memory for a ring of blocks is
+ * (capability bit 15): on the heap of the ESP32, a small fixed one in a
+ * CC3200 build without debug messages; the server sends no-store to no
+ * other box. */
+#if CFW_RAM_STREAM
+/* The player starts a RAM download once this many blocks behind the header
+ * have arrived, and goes on with as many after it ran dry (the ring may
+ * hold only a few). */
+#ifdef CFW_ESP32
+#define CLOUD_RAM_START 6
+#else
+#define CLOUD_RAM_START 2
+#endif
+/* Copies n bytes at file offset pos of the RAM download into buf: n, 0 when
+ * they have not arrived yet, -1 when they are no longer held. Everything
+ * before the end of the bytes copied may then be overwritten. */
+int cloud_ram_read(uint32_t pos, uint8_t *buf, unsigned n);
+/* The player is done with the RAM download: its memory is cleared and
+ * freed once the download no longer writes it. */
+void cloud_ram_release(void);
+#endif
 
 /* Requests the content of uid from offset; token NULL for
  * v1. if_range is the audio_id for a resumed request. Cancels a running

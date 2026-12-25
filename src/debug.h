@@ -11,11 +11,12 @@
 void debug_init(void);
 void debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
-/* CFW_DEBUG (Makefile): 1 keeps the messages of normal operation, errors,
- * state changes and those standing for log records; 2 adds the verbose
- * bring-up diagnostics of debug_verbose(). At level 1 a debug_verbose()
- * call is compiled out: its arguments are checked but never evaluated, so
- * they must have no side effects. */
+/* CFW_DEBUG (Makefile): 0 compiles every message out (the CC3200 default:
+ * their texts are 14 KB of its SRAM); 1 keeps the messages of normal
+ * operation, errors, state changes and those standing for log records;
+ * 2 adds the verbose bring-up diagnostics of debug_verbose(). The arguments of a call that is
+ * compiled out are checked but never evaluated, so they must have no side
+ * effects. */
 #ifndef CFW_DEBUG
 #define CFW_DEBUG 1
 #endif
@@ -26,6 +27,15 @@ void debug_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 #define debug_verbose(...) debug_printf(__VA_ARGS__)
 #else
 #define debug_verbose(...)             \
+    do                                 \
+    {                                  \
+        if (0)                         \
+            debug_printf(__VA_ARGS__); \
+    } while (0)
+#endif
+#if CFW_DEBUG < 1 && !defined(CFW_VERBOSE_MODULE)
+/* the name inside is not expanded again: the function; debug.c undefines this */
+#define debug_printf(...)              \
     do                                 \
     {                                  \
         if (0)                         \

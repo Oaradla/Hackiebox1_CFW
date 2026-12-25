@@ -16,6 +16,7 @@
 #include "semphr.h"
 #include "task.h"
 #include "debug.h"
+#undef debug_printf /* compiled out at level 0 (debug.h) */
 
 #define SYSCLK 80000000u
 

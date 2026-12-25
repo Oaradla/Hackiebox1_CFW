@@ -168,6 +168,9 @@ def depth(f, kern=False, in_panic=False, stack=(), calm=False):
             continue
         if in_panic and kind(g) in PANIC and kind(f) not in PANIC:
             d, p = NESTED, [label(g) + ":nested"]
+        elif kind(f) == "do_panic" and g in stack:
+            # the delay of a paced panic in the delay it came from: a second panic there ends at fault_claim
+            d, p = own(g) + NESTED, [label(g) + ":nested"]
         else:
             d, p = depth(g, kern, in_panic or kind(f) in PANIC, stack + (f,), calm)
         o = own(f) + (0 if (base(funcs[f][0]), base(funcs[g][0])) in NO_VLA else vla_of(f))

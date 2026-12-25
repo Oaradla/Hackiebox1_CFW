@@ -14,6 +14,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#ifndef CFW_RAM_STREAM
+#define CFW_RAM_STREAM 0 /* see cloud.h */
+#endif
+
 /* the bits of the features this firmware implements, and no
  * other. A feature's bit is added here only together with the feature. */
 #define EXT_CAP_F1_RESUME (1u << 0)
@@ -31,13 +35,16 @@
 #define EXT_CAP_F14_IDLE_TIMES (1u << 12)
 #define EXT_CAP_F15_TEMPORARY (1u << 13)
 #define EXT_CAP_F16_GLOBAL_RESUME (1u << 14) /* requires F1 and F12 */
+/* content answered with Cache-Control: no-store plays from RAM only, never
+ * from the card; only where the memory is (CFW_RAM_STREAM) */
+#define EXT_CAP_F17_RAM_STREAM (1u << 15)
 /* 0x3FFF. F9 has no bit. F12 has no bit dependency; its
  * commands 64 and 73 use ext_store() and cloud_remote_update_check()
  * (remote.c). */
 #define EXT_CAPS (EXT_CAP_F1_RESUME | EXT_CAP_F2_SHUFFLE | EXT_CAP_F3_SLEEP | EXT_CAP_F4_EVENT_TAGS | EXT_CAP_F5_RESTART | \
                   EXT_CAP_F6_PER_FIGURE | EXT_CAP_F8_FOREIGN | EXT_CAP_F7_GLOBAL | EXT_CAP_F10_LOCKS |                     \
                   EXT_CAP_F11_EVENT_EXT | EXT_CAP_F12_REMOTE | EXT_CAP_F13_BATTERY | EXT_CAP_F14_IDLE_TIMES |              \
-                  EXT_CAP_F15_TEMPORARY | EXT_CAP_F16_GLOBAL_RESUME)
+                  EXT_CAP_F15_TEMPORARY | EXT_CAP_F16_GLOBAL_RESUME | (CFW_RAM_STREAM ? EXT_CAP_F17_RAM_STREAM : 0))
 
 /* --- protocol (called by the cloud activity) --- */
 
